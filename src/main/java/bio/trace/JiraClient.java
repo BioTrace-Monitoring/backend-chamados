@@ -3,6 +3,7 @@ package bio.trace;
 import com.google.gson.Gson;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
+import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 
@@ -620,30 +621,304 @@ public class JiraClient {
 
 
     public Double calcularSlaEmpresa() throws IOException, InterruptedException {
-        JsonArray chamados = buscarTodosChamados();
+        return calcularSla(buscarTodosChamados());
+    }
+
+    /** SLA (média + desvio + 10 min) calculado apenas com os chamados do período. */
+    public Double calcularSlaPeriodo(LocalDate inicio, LocalDate fim)
+            throws IOException, InterruptedException {
+
+        validarPeriodo(inicio, fim);
+        return calcularSla(buscarTodosChamadosPeriodo(inicio, fim));
+    }
+
+    private static void validarPeriodo(LocalDate inicio, LocalDate fim) {
+        if (inicio == null || fim == null || inicio.isAfter(fim)) {
+            throw new IllegalArgumentException("Período inválido.");
+        }
+    }
+
+    private static double calcularSla(JsonArray chamados) {
         if (chamados.isEmpty()) {
             return 0.0;
         }
-
-        long somaMinutos = 0;
-        int quantidade = 0;
+        List<Long> minutosFechados = new ArrayList<>();
         for (JsonElement item : chamados) {
             JsonObject chamado = item.getAsJsonObject();
             if (!chamado.get("aberto").getAsBoolean()) {
-                somaMinutos += chamado.get("tempoMinutos").getAsLong();
-                quantidade++;
+                minutosFechados.add(chamado.get("tempoMinutos").getAsLong());
             }
         }
-        double media = quantidade == 0 ? 0.0 : (double) somaMinutos / quantidade;
+        return calcularSla(minutosFechados);
+    }
 
-        double somaDosQuadrados = 0.0;
-        for (JsonElement item : chamados) {
-            double diferenca = media
-                    - item.getAsJsonObject().get("tempoMinutos").getAsLong();
-            somaDosQuadrados += diferenca * diferenca;
+    /** Mantém a mesma população na média e no desvio (só concluídos) + 10 min de folga. */
+    private static double calcularSla(List<Long> minutosFechados) {
+        if (minutosFechados.isEmpty()) {
+            return 10.0;
         }
 
-        return Math.sqrt(somaDosQuadrados / chamados.size()) + 10;
+        double soma = 0.0;
+        for (long minutos : minutosFechados) {
+            soma += minutos;
+        }
+        double media = soma / minutosFechados.size();
+
+        double somaDosQuadrados = 0.0;
+        for (long minutos : minutosFechados) {
+            double diferenca = media - minutos;
+            somaDosQuadrados += diferenca * diferenca;
+        }
+        double desvio = Math.sqrt(somaDosQuadrados / minutosFechados.size());
+
+        return media + desvio + 10;
+    }
+
+    /**
+     * Desempenho da equipe em um período. A equipe são os responsáveis distintos dos
+     * chamados do projeto. "Chamado do período" é todo issue criado ou fechado nele;
+     * "atendido" é o issue com resolutiondate no período.
+     *
+     * O SLA é recalculado somente com os atendimentos do período
+     * (média + desvio + 10 min), e não com o histórico inteiro.
+     */
+    public JsonObject buscarDesempenhoEquipe(LocalDate inicio, LocalDate fim)
+            throws IOException, InterruptedException, SQLException {
+
+        validarPeriodo(inicio, fim);
+
+        JsonArray listaBruta = buscarIssues(
+                "project = " + JIRA_PROJECT + " ORDER BY created ASC",
+                "summary,status,priority,created,updated,resolutiondate,assignee");
+
+        OffsetDateTime agora = OffsetDateTime.now();
+        LocalDate fimExclusivo = fim.plusDays(1);
+
+        Map<String, String> nomePorAccountId = new HashMap<>();
+        List<ChamadoEquipe> chamados = new ArrayList<>();
+
+        for (JsonElement item : listaBruta) {
+            JsonObject issue = item.getAsJsonObject();
+            JsonObject campos = issue.getAsJsonObject("fields");
+
+            JsonObject assignee = campos.getAsJsonObject("assignee");
+            if (assignee == null || assignee.isJsonNull()) {
+                continue;
+            }
+            String accountId = texto(assignee, "accountId");
+            if (accountId.isEmpty()) {
+                continue;
+            }
+            String nome = texto(assignee, "displayName");
+            nomePorAccountId.putIfAbsent(accountId, nome.isEmpty() ? accountId : nome);
+
+            JsonObject limpo = limparChamado(item, agora);
+            String titulo = texto(campos, "summary");
+            OffsetDateTime criado = parseDataJira(texto(campos, "created"));
+            OffsetDateTime atualizado = nuloOuAusente(campos, "updated")
+                    ? criado : parseDataJira(texto(campos, "updated"));
+            chamados.add(new ChamadoEquipe(
+                    texto(issue, "key"),
+                    accountId,
+                    titulo,
+                    extrairAparelho(titulo),
+                    limpo.get("aberto").getAsBoolean()
+                            && limpo.get("emAndamento").getAsBoolean(),
+                    criado,
+                    atualizado,
+                    nuloOuAusente(campos, "resolutiondate")
+                            ? null : parseDataJira(texto(campos, "resolutiondate")),
+                    limpo.get("tempoMinutos").getAsLong()));
+        }
+
+        // SLA do período: média + desvio dos atendimentos fechados no período + folga.
+        List<Long> minutosFechadosNoPeriodo = new ArrayList<>();
+        for (ChamadoEquipe chamado : chamados) {
+            if (chamado.resolvido != null
+                    && noPeriodo(chamado.resolvido.toLocalDate(), inicio, fimExclusivo)) {
+                minutosFechadosNoPeriodo.add(chamado.tempoMinutos);
+            }
+        }
+        double sla = calcularSla(minutosFechadosNoPeriodo);
+        int slaMinutos = (int) sla;
+
+        Map<String, Integer> totalPorResponsavel = new HashMap<>();
+        Map<String, Integer> atendidosPorResponsavel = new HashMap<>();
+        Map<String, Integer> dentroSlaPorResponsavel = new HashMap<>();
+
+        for (ChamadoEquipe chamado : chamados) {
+            boolean criadoNoPeriodo = noPeriodo(
+                    chamado.criado.toLocalDate(), inicio, fimExclusivo);
+            boolean fechadoNoPeriodo = chamado.resolvido != null && noPeriodo(
+                    chamado.resolvido.toLocalDate(), inicio, fimExclusivo);
+            if (!criadoNoPeriodo && !fechadoNoPeriodo) {
+                continue;
+            }
+
+            totalPorResponsavel.merge(chamado.accountId, 1, Integer::sum);
+
+            if (fechadoNoPeriodo) {
+                atendidosPorResponsavel.merge(chamado.accountId, 1, Integer::sum);
+                if (chamado.tempoMinutos <= slaMinutos) {
+                    dentroSlaPorResponsavel.merge(chamado.accountId, 1, Integer::sum);
+                }
+            }
+        }
+
+        // Mesma regra de calcularTaxaRechamada: mesmo aparelho/tipo, até 7 dias
+        // do anterior e no mínimo 60 s entre as criações. A JQL já vem ordenada.
+        Map<String, OffsetDateTime> ultimaCriacaoPorGrupo = new HashMap<>();
+        Map<String, Integer> rechamadasPorResponsavel = new HashMap<>();
+
+        for (ChamadoEquipe chamado : chamados) {
+            String aparelho = extrairAparelho(chamado.titulo);
+            String tipo = extrairTipo(chamado.titulo);
+            if (aparelho.isEmpty() || tipo.isEmpty()) {
+                continue;
+            }
+
+            String grupo = aparelho + "|" + tipo;
+            OffsetDateTime anterior = ultimaCriacaoPorGrupo.get(grupo);
+            if (anterior != null) {
+                boolean criadoNoPeriodo = noPeriodo(
+                        chamado.criado.toLocalDate(), inicio, fimExclusivo);
+                long segundos = Duration.between(anterior, chamado.criado).getSeconds();
+                if (criadoNoPeriodo
+                        && segundos >= 60
+                        && ChronoUnit.DAYS.between(anterior, chamado.criado) <= 7) {
+                    rechamadasPorResponsavel.merge(chamado.accountId, 1, Integer::sum);
+                }
+            }
+            ultimaCriacaoPorGrupo.put(grupo, chamado.criado);
+        }
+
+        // Chamados em andamento: resolve o hospital pelo número de série do aparelho.
+        Set<String> aparelhosEmAndamento = new HashSet<>();
+        for (ChamadoEquipe chamado : chamados) {
+            if (chamado.emAndamento && !chamado.aparelho.isEmpty()) {
+                aparelhosEmAndamento.add(chamado.aparelho);
+            }
+        }
+        Map<String, String> hospitalPorAparelho =
+                new BancoClient().buscarHospitaisPorNumeroSerie(aparelhosEmAndamento);
+
+        List<JsonObject> funcionarios = new ArrayList<>();
+        for (Map.Entry<String, String> entrada : nomePorAccountId.entrySet()) {
+            String accountId = entrada.getKey();
+            int total = totalPorResponsavel.getOrDefault(accountId, 0);
+            int atendidos = atendidosPorResponsavel.getOrDefault(accountId, 0);
+            int dentroSla = dentroSlaPorResponsavel.getOrDefault(accountId, 0);
+            int rechamadas = rechamadasPorResponsavel.getOrDefault(accountId, 0);
+
+            double aproveitamento = total == 0 ? 0.0
+                    : Math.round((double) atendidos / total * 1000) / 10.0;
+            String statusPlantao = total == 0 ? "SEM CHAMADOS"
+                    : aproveitamento >= 80.0 ? "OK"
+                    : aproveitamento >= 50.0 ? "ATENÇÃO" : "CRÍTICO";
+
+            JsonObject item = new JsonObject();
+            item.addProperty("nome", entrada.getValue());
+            item.addProperty("accountId", accountId);
+            item.addProperty("totalChamados", total);
+            item.addProperty("qtdAtendidos", atendidos);
+            item.addProperty("aderenciaSla", atendidos == 0 ? 0.0
+                    : Math.round((double) dentroSla / atendidos * 1000) / 10.0);
+            item.addProperty("qtdDentroSla", dentroSla);
+            item.addProperty("qtdRechamadas", rechamadas);
+            item.addProperty("statusPlantao", statusPlantao);
+            item.addProperty("statusPlantaoRatio", atendidos + "/" + total);
+            item.addProperty("aproveitamentoPercentual", aproveitamento);
+
+            // Cada pessoa tem no máximo um WIP: o mais recentemente atualizado.
+            ChamadoEquipe emAndamento = null;
+            for (ChamadoEquipe chamado : chamados) {
+                if (!chamado.emAndamento || !accountId.equals(chamado.accountId)) {
+                    continue;
+                }
+                if (emAndamento == null
+                        || chamado.atualizado.isAfter(emAndamento.atualizado)) {
+                    emAndamento = chamado;
+                }
+            }
+
+            if (emAndamento == null) {
+                item.addProperty("hospitalEmAndamento", "");
+                item.add("chamadoEmAndamento", JsonNull.INSTANCE);
+            } else {
+                String hospital = emAndamento.aparelho.isEmpty()
+                        ? "Sem aparelho identificado"
+                        : hospitalPorAparelho.getOrDefault(
+                                emAndamento.aparelho, "Sem hospital vinculado");
+                item.addProperty("hospitalEmAndamento", hospital);
+
+                JsonObject atual = new JsonObject();
+                atual.addProperty("chave", emAndamento.chave);
+                atual.addProperty("aparelho", emAndamento.aparelho);
+                atual.addProperty("hospital", hospital);
+                item.add("chamadoEmAndamento", atual);
+            }
+
+            funcionarios.add(item);
+        }
+
+        funcionarios.sort(Comparator.comparing(
+                (JsonObject f) -> f.get("nome").getAsString(),
+                String.CASE_INSENSITIVE_ORDER));
+
+        JsonArray lista = new JsonArray();
+        funcionarios.forEach(lista::add);
+
+        JsonObject resultado = new JsonObject();
+        resultado.addProperty("inicio", inicio.toString());
+        resultado.addProperty("fim", fim.toString());
+        resultado.addProperty("slaPeriodoMinutos", Math.round(sla * 10) / 10.0);
+        resultado.add("funcionarios", lista);
+        return resultado;
+    }
+
+    /** Lista de funcionários de um período, sem os metadados do SLA. */
+    public JsonArray buscarDesempenhoEquipePeriodo(LocalDate inicio, LocalDate fim)
+            throws IOException, InterruptedException, SQLException {
+        return buscarDesempenhoEquipe(inicio, fim).getAsJsonArray("funcionarios");
+    }
+
+    public JsonArray buscarDesempenhoEquipeDia(LocalDate dia)
+            throws IOException, InterruptedException, SQLException {
+        if (dia == null) {
+            throw new IllegalArgumentException("Informe a data do plantão.");
+        }
+        return buscarDesempenhoEquipePeriodo(dia, dia);
+    }
+
+    /** Quem está com chamado em andamento agora e em qual hospital. */
+    public JsonObject buscarEmAndamentoEquipe()
+            throws IOException, InterruptedException, SQLException {
+
+        LocalDate hoje = LocalDate.now();
+        JsonObject completo = buscarDesempenhoEquipe(hoje, hoje);
+        JsonArray funcionarios = new JsonArray();
+
+        for (JsonElement elemento : completo.getAsJsonArray("funcionarios")) {
+            JsonObject funcionario = elemento.getAsJsonObject();
+            if (funcionario.get("chamadoEmAndamento").isJsonNull()) {
+                continue;
+            }
+            // Mantém todas as métricas do dia (chamados, SLA, rechamadas, plantão)
+            // e acrescenta o hospital do WIP.
+            funcionarios.add(funcionario);
+        }
+
+        JsonObject resultado = new JsonObject();
+        resultado.addProperty("dia", hoje.toString());
+        resultado.add("slaPeriodoMinutos", completo.get("slaPeriodoMinutos"));
+        resultado.addProperty("totalEmAndamento", funcionarios.size());
+        resultado.add("funcionarios", funcionarios);
+        return resultado;
+    }
+
+    private static boolean noPeriodo(
+            LocalDate data, LocalDate inicio, LocalDate fimExclusivo) {
+        return !data.isBefore(inicio) && data.isBefore(fimExclusivo);
     }
 
     public String buscarChamadosPorResponsavel(String responsavel)
@@ -802,6 +1077,33 @@ public class JiraClient {
                 .replaceAll("\\s+", " ")
                 .trim()
                 .toLowerCase(Locale.ROOT);
+    }
+
+    private static final class ChamadoEquipe {
+        final String chave;
+        final String accountId;
+        final String titulo;
+        final String aparelho;
+        final boolean emAndamento;
+        final OffsetDateTime criado;
+        final OffsetDateTime atualizado;
+        final OffsetDateTime resolvido;
+        final long tempoMinutos;
+
+        ChamadoEquipe(String chave, String accountId, String titulo, String aparelho,
+                      boolean emAndamento, OffsetDateTime criado,
+                      OffsetDateTime atualizado, OffsetDateTime resolvido,
+                      long tempoMinutos) {
+            this.chave = chave;
+            this.accountId = accountId;
+            this.titulo = titulo;
+            this.aparelho = aparelho;
+            this.emAndamento = emAndamento;
+            this.criado = criado;
+            this.atualizado = atualizado;
+            this.resolvido = resolvido;
+            this.tempoMinutos = tempoMinutos;
+        }
     }
 
     private static final class ChamadoRechamada {

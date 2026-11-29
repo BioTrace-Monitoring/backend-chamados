@@ -47,6 +47,9 @@ public class Main {
         server.createContext("/jira/sla/aderencia", Main::slaAderencia);
         server.createContext("/jira/sla/tempo-medio-por-hospital", Main::tempoMedioPorHospital);
         server.createContext("/jira/rechamada", Main::rechamada);
+        server.createContext("/api/dashboard/equipe/em-andamento", Main::emAndamentoEquipe);
+        server.createContext("/api/dashboard/equipe", Main::desempenhoEquipe);
+        server.createContext("/api/dashboard/equipe/dia", Main::desempenhoEquipe);
         server.createContext(
                 "/api/dashboard/chamados/abertos",
                 Main::totalAbertosPorPeriodo
@@ -72,6 +75,9 @@ public class Main {
         System.out.println("  GET  /jira/sla/empresa");
         System.out.println("  GET  /jira/sla/tempo-medio-por-hospital?inicio=YYYY-MM-DD&fim=YYYY-MM-DD&sla=60");
         System.out.println("  GET  /jira/rechamada?dias=7&minSegundos=60");
+        System.out.println("  GET  /api/dashboard/equipe/em-andamento");
+        System.out.println("  GET  /api/dashboard/equipe?periodo=hoje|ontem|semanal");
+        System.out.println("  GET  /api/dashboard/equipe?inicio=YYYY-MM-DD&fim=YYYY-MM-DD");
     }
 
     /** GET / — health check com a lista de rotas disponíveis. */
@@ -107,7 +113,11 @@ public class Main {
                       {"metodo":"GET","path":"/jira/sla/tempo-medio-periodo","params":["inicio","fim"]},
                       {"metodo":"GET","path":"/jira/sla/empresa"},
                       {"metodo":"GET","path":"/jira/sla/tempo-medio-por-hospital","params":["inicio","fim","sla"],"default":"sla=60"},
-                      {"metodo":"GET","path":"/jira/rechamada","params":["dias"],"default":"7"}
+                      {"metodo":"GET","path":"/jira/rechamada","params":["dias"],"default":"7"},
+                      {"metodo":"GET","path":"/api/dashboard/equipe/em-andamento"},
+                      {"metodo":"GET","path":"/api/dashboard/equipe","params":["periodo"],"default":"periodo=hoje","opcoes":["hoje","ontem","semanal"]},
+                      {"metodo":"GET","path":"/api/dashboard/equipe","params":["inicio","fim"]},
+                      {"metodo":"GET","path":"/api/dashboard/equipe/dia","params":["data"],"default":"data=hoje"}
                     ]
                     """);
             json.add("rotas", rotas);
@@ -503,6 +513,76 @@ public class Main {
             json.addProperty("qtdAtrasos", JIRA.buscarQtdNaoAderenciaSla(inicio, fim));
 
             enviarJson(exchange, 200, GSON.toJson(json));
+        } catch (Exception e) {
+            enviarErro(exchange, e);
+        } finally {
+            exchange.close();
+        }
+    }
+
+    /** GET /api/dashboard/equipe/em-andamento — quem está atendendo onde agora. */
+    private static void emAndamentoEquipe(HttpExchange exchange) throws IOException {
+        if (!preparar(exchange)) return;
+
+        try {
+            if (!"GET".equalsIgnoreCase(exchange.getRequestMethod())) {
+                metodoNaoPermitido(exchange);
+                return;
+            }
+            enviarJson(exchange, 200, GSON.toJson(JIRA.buscarEmAndamentoEquipe()));
+        } catch (Exception e) {
+            enviarErro(exchange, e);
+        } finally {
+            exchange.close();
+        }
+    }
+
+    /**
+     * GET /api/dashboard/equipe?periodo=hoje|ontem|semanal
+     * GET /api/dashboard/equipe?inicio=YYYY-MM-DD&fim=YYYY-MM-DD
+     * GET /api/dashboard/equipe/dia?data=YYYY-MM-DD (compatibilidade)
+     */
+    private static void desempenhoEquipe(HttpExchange exchange) throws IOException {
+        if (!preparar(exchange)) return;
+
+        try {
+            if (!"GET".equalsIgnoreCase(exchange.getRequestMethod())) {
+                metodoNaoPermitido(exchange);
+                return;
+            }
+
+            Map<String, String> params = queryParams(exchange.getRequestURI().getRawQuery());
+            LocalDate hoje = LocalDate.now();
+            String caminho = exchange.getRequestURI().getPath();
+            LocalDate inicio;
+            LocalDate fim;
+
+            if (caminho != null && caminho.endsWith("/dia")) {
+                inicio = fim = LocalDate.parse(
+                        params.getOrDefault("data", hoje.toString()));
+            } else if (params.containsKey("inicio") || params.containsKey("fim")) {
+                if (!params.containsKey("inicio") || !params.containsKey("fim")) {
+                    throw new IllegalArgumentException("Informe inicio e fim.");
+                }
+                inicio = LocalDate.parse(params.get("inicio"));
+                fim = LocalDate.parse(params.get("fim"));
+            } else {
+                String periodo = params.getOrDefault("periodo", "hoje");
+                if ("hoje".equalsIgnoreCase(periodo)) {
+                    inicio = fim = hoje;
+                } else if ("ontem".equalsIgnoreCase(periodo)) {
+                    inicio = fim = hoje.minusDays(1);
+                } else if ("semanal".equalsIgnoreCase(periodo)) {
+                    inicio = hoje.minusDays(6);
+                    fim = hoje;
+                } else {
+                    throw new IllegalArgumentException(
+                            "periodo inválido: use hoje, ontem ou semanal.");
+                }
+            }
+
+            enviarJson(exchange, 200,
+                    GSON.toJson(JIRA.buscarDesempenhoEquipe(inicio, fim)));
         } catch (Exception e) {
             enviarErro(exchange, e);
         } finally {
