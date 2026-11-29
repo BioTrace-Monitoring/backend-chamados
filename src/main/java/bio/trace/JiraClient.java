@@ -21,7 +21,6 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.OffsetDateTime;
-import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Base64;
@@ -38,13 +37,11 @@ import java.util.regex.Pattern;
 
 public class JiraClient {
 
-    private static final String JIRA_DOMINIO = env("JIRA_DOMINIO");
-    private static final String JIRA_EMAIL = env("JIRA_EMAIL");
-    private static final String JIRA_API_TOKEN = env("JIRA_API_TOKEN");
     private static final String JIRA_PROJECT = envOuPadrao("JIRA_PROJECT", "IB");
 
     private static final Pattern BRACKET = Pattern.compile("\\[([^\\]]+)\\]");
-    private static final Pattern LABEL_HOSPITAL = Pattern.compile("hospital-([0-9]{1,16})");
+    private static final Pattern HOSPITAL_NA_DESCRICAO = Pattern.compile(
+            "(?im)^\\h*(?:hospital|nome\\h+do\\h+hospital)\\h*:\\h*(.*?)\\h*$");
     private static final Pattern TIMESTAMP_FINAL =
             Pattern.compile("\\s+-\\s+\\d{2}/\\d{2}/\\d{4}\\s+\\d{2}:\\d{2}:\\d{2}\\s*$");
 
@@ -61,6 +58,30 @@ public class JiraClient {
         return valor == null || valor.isBlank() ? padrao : valor.trim();
     }
 
+    private static String resolverBaseApi() {
+        String cloudId = envOuPadrao("JIRA_CLOUD_ID", "");
+        if (!cloudId.isEmpty()) {
+            if (!cloudId.matches("[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")) {
+                throw new IllegalStateException("JIRA_CLOUD_ID deve ser o UUID do site Jira Cloud.");
+            }
+            return "https://api.atlassian.com/ex/jira/" + cloudId + "/rest/api/3";
+        }
+
+        String dominio = env("JIRA_DOMINIO");
+        try {
+            URI uri = URI.create(dominio);
+            if ("https".equalsIgnoreCase(uri.getScheme()) && uri.getHost() != null
+                    && uri.getUserInfo() == null && uri.getQuery() == null && uri.getFragment() == null) {
+                return dominio.replaceFirst("/+$", "") + "/rest/api/3";
+            }
+        } catch (IllegalArgumentException ignorada) {
+            // Não inclui o valor configurado na mensagem de erro.
+        }
+        throw new IllegalStateException("JIRA_DOMINIO deve ser a URL HTTPS base do site Jira Cloud.");
+    }
+
+    private final String baseApi = resolverBaseApi();
+
     private final HttpClient httpClient = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(10))
             .build();
@@ -68,7 +89,7 @@ public class JiraClient {
     private final Gson gson = new Gson();
 
     private final String authorization = "Basic " + Base64.getEncoder()
-            .encodeToString((JIRA_EMAIL + ":" + JIRA_API_TOKEN)
+            .encodeToString((env("JIRA_EMAIL") + ":" + env("JIRA_API_TOKEN"))
                     .getBytes(StandardCharsets.UTF_8));
 
     /**
@@ -98,24 +119,7 @@ public class JiraClient {
                 corpo.addProperty("nextPageToken", nextPageToken);
             }
 
-            HttpRequest request = HttpRequest.newBuilder()
-                    .uri(URI.create(JIRA_DOMINIO + "/rest/api/3/search/jql"))
-                    .header("Authorization", authorization)
-                    .header("Accept", "application/json")
-                    .header("Content-Type", "application/json")
-                    .POST(HttpRequest.BodyPublishers.ofString(corpo.toString()))
-                    .timeout(Duration.ofSeconds(30))
-                    .build();
-
-            HttpResponse<String> response = httpClient.send(
-                    request, HttpResponse.BodyHandlers.ofString());
-
-            if (response.statusCode() != 200) {
-                throw new RuntimeException("Erro ao consultar Jira: HTTP "
-                        + response.statusCode() + " - " + response.body());
-            }
-
-            JsonObject json = JsonParser.parseString(response.body()).getAsJsonObject();
+            JsonObject json = consultarJira("/search/jql", corpo, Duration.ofSeconds(30)).getAsJsonObject();
 
             JsonArray pagina = json.getAsJsonArray("issues");
             if (pagina != null) {
@@ -139,26 +143,9 @@ public class JiraClient {
             throw new IllegalArgumentException("Informe o nome do usuário.");
         }
 
-        String url = JIRA_DOMINIO + "/rest/api/3/user/search?query="
+        String caminho = "/user/search?query="
                 + URLEncoder.encode(nome.trim(), StandardCharsets.UTF_8);
-
-        HttpRequest request = HttpRequest.newBuilder()
-                .uri(URI.create(url))
-                .header("Authorization", authorization)
-                .header("Accept", "application/json")
-                .timeout(Duration.ofSeconds(30))
-                .GET()
-                .build();
-
-        HttpResponse<String> response = httpClient.send(
-                request, HttpResponse.BodyHandlers.ofString());
-
-        if (response.statusCode() != 200) {
-            throw new RuntimeException("Erro ao buscar usuário: HTTP "
-                    + response.statusCode() + " - " + response.body());
-        }
-
-        JsonArray usuarios = JsonParser.parseString(response.body()).getAsJsonArray();
+        JsonArray usuarios = consultarJira(caminho, null, Duration.ofSeconds(30)).getAsJsonArray();
         for (JsonElement elemento : usuarios) {
             JsonObject usuario = elemento.getAsJsonObject();
             String nomeEncontrado = texto(usuario, "displayName");
@@ -223,56 +210,41 @@ public class JiraClient {
         return chamadosLimpos;
     }
 
-    public JsonArray buscarFuncionariosComChamadosConcluidos() throws IOException, InterruptedException {
+    public JsonArray buscarFuncionariosComChamados() throws IOException, InterruptedException {
         Map<String, JsonObject> funcionarios = new LinkedHashMap<>();
         String projeto = URLEncoder.encode(JIRA_PROJECT, StandardCharsets.UTF_8);
         for (JsonElement usuario : buscarUsuariosAtribuiveis(projeto)) {
-            registrarFuncionario(funcionarios, usuario.getAsJsonObject());
+            JsonObject dadosUsuario = usuario.getAsJsonObject();
+            String tipo = texto(dadosUsuario, "accountType");
+            if (tipo.isEmpty() || "atlassian".equals(tipo)) {
+                registrarFuncionario(funcionarios, dadosUsuario);
+            }
         }
 
-        String campoHospital = envOuPadrao("JIRA_CAMPO_HOSPITAL_ID", "");
-        if (!campoHospital.isEmpty() && !campoHospital.matches("customfield_[0-9]+")) {
-            throw new IllegalStateException("JIRA_CAMPO_HOSPITAL_ID deve ser um ID customfield do Jira.");
-        }
-        OffsetDateTime agora = OffsetDateTime.now(ZoneOffset.UTC);
-        OffsetDateTime limite = agora.minusMonths(12);
-        // A JQL interpreta datas no fuso do Jira; o recorte exato é feito abaixo.
-        String jql = "project = " + JIRA_PROJECT + " AND assignee IS NOT EMPTY"
-                + " AND statusCategory = Done AND resolutiondate >= '" + limite.toLocalDate().minusDays(1)
-                + "' ORDER BY resolutiondate DESC";
-        String campos = "summary,assignee,resolutiondate,labels" + (campoHospital.isEmpty() ? "" : "," + campoHospital);
+        String jql = "project = " + JIRA_PROJECT + " ORDER BY created DESC";
+        String campos = "summary,assignee,status,created,resolutiondate,description";
         Map<String, JsonObject> chamados = new LinkedHashMap<>();
         for (JsonElement item : buscarIssues(jql, campos)) {
             JsonObject issue = item.getAsJsonObject();
             JsonObject dados = issue.getAsJsonObject("fields");
-            if (nuloOuAusente(dados, "assignee") || nuloOuAusente(dados, "resolutiondate")) continue;
-
-            OffsetDateTime resolvido = parseDataJira(texto(dados, "resolutiondate"));
-            if (resolvido.isBefore(limite) || resolvido.isAfter(agora)) continue;
-            JsonObject funcionario = registrarFuncionario(funcionarios, dados.getAsJsonObject("assignee"));
-            if (funcionario == null) continue;
+            JsonObject funcionario = nuloOuAusente(dados, "assignee") ? null
+                    : registrarFuncionario(funcionarios, dados.getAsJsonObject("assignee"));
+            if (funcionario == null) {
+                funcionario = registrarFuncionario(funcionarios, "sem-responsavel", "Sem responsável");
+            }
 
             JsonObject chamado = new JsonObject();
             chamado.addProperty("id", texto(issue, "key"));
+            chamado.addProperty("status", nuloOuAusente(dados, "status") ? null
+                    : texto(dados.getAsJsonObject("status"), "name"));
+            chamado.addProperty("criadoEm", parseDataJira(texto(dados, "created")).toString());
             String equipamento = extrairAparelho(texto(dados, "summary"));
             if (!equipamento.isEmpty() && !equipamento.toLowerCase(Locale.ROOT).startsWith("alerta")) {
                 chamado.addProperty("equipamento", equipamento);
             }
-            JsonElement labels = dados.get("labels");
-            Long hospitalId = idDasLabels(labels, LABEL_HOSPITAL);
-            JsonElement hospital = dados.get(campoHospital);
-            if (hospital != null && hospital.isJsonPrimitive()) {
-                try {
-                    long numero = hospital.getAsBigDecimal().longValueExact();
-                    if (numero > 0 && numero <= 9_007_199_254_740_991L) {
-                        hospitalId = numero;
-                    }
-                } catch (NumberFormatException | ArithmeticException ignorada) {
-                    // Mantém o ID da etiqueta quando o campo personalizado for inválido.
-                }
-            }
-            if (hospitalId != null) chamado.addProperty("hospitalId", hospitalId);
-            chamado.addProperty("resolvidoEm", resolvido.toString());
+            chamado.addProperty("nomeHospital", extrairNomeHospital(dados.get("description")));
+            chamado.addProperty("resolvidoEm", nuloOuAusente(dados, "resolutiondate") ? null
+                    : parseDataJira(texto(dados, "resolutiondate")).toString());
             chamados.put(texto(issue, "id"), chamado);
             funcionario.getAsJsonArray("chamados").add(chamado);
         }
@@ -288,19 +260,39 @@ public class JiraClient {
         return resultado;
     }
 
-    private static Long idDasLabels(JsonElement labels, Pattern padrao) {
-        if (labels == null || !labels.isJsonArray()) return null;
-        Long id = null;
-        for (JsonElement label : labels.getAsJsonArray()) {
-            if (!label.isJsonPrimitive() || !label.getAsJsonPrimitive().isString()) continue;
-            Matcher resultado = padrao.matcher(label.getAsString());
-            if (!resultado.matches()) continue;
-            long candidato = Long.parseLong(resultado.group(1));
-            if (candidato <= 0 || candidato > 9_007_199_254_740_991L) continue;
-            if (id != null && id != candidato) return null;
-            id = candidato;
+    private static String extrairNomeHospital(JsonElement descricao) {
+        if (descricao == null || descricao.isJsonNull()) return null;
+
+        StringBuilder textoDescricao = new StringBuilder();
+        if (descricao.isJsonPrimitive() && descricao.getAsJsonPrimitive().isString()) {
+            textoDescricao.append(descricao.getAsString());
+        } else {
+            acrescentarTextoAdf(descricao, textoDescricao);
         }
-        return id;
+
+        Matcher linha = HOSPITAL_NA_DESCRICAO.matcher(textoDescricao);
+        while (linha.find()) {
+            if (!linha.group(1).isBlank()) return linha.group(1);
+        }
+        return null;
+    }
+
+    // O Jira Cloud retorna descrições formatadas como uma árvore ADF.
+    private static void acrescentarTextoAdf(JsonElement elemento, StringBuilder destino) {
+        if (!elemento.isJsonObject()) return;
+        JsonObject no = elemento.getAsJsonObject();
+        String tipo = texto(no, "type");
+        if ("text".equals(tipo)) {
+            destino.append(texto(no, "text"));
+        } else {
+            JsonElement conteudo = no.get("content");
+            if (conteudo != null && conteudo.isJsonArray()) {
+                conteudo.getAsJsonArray().forEach(filho -> acrescentarTextoAdf(filho, destino));
+            }
+            if ("paragraph".equals(tipo) || "heading".equals(tipo) || "hardBreak".equals(tipo)) {
+                destino.append('\n');
+            }
+        }
     }
 
     private JsonArray buscarUsuariosAtribuiveis(String projeto) throws IOException, InterruptedException {
@@ -336,9 +328,11 @@ public class JiraClient {
     private static JsonObject registrarFuncionario(Map<String, JsonObject> funcionarios, JsonObject usuario) {
         String id = texto(usuario, "accountId");
         String nome = texto(usuario, "displayName").trim();
-        String tipo = texto(usuario, "accountType");
-        if (id.isBlank() || nome.isEmpty() || (!tipo.isEmpty() && !"atlassian".equals(tipo))) return null;
+        if (id.isBlank()) return null;
+        return registrarFuncionario(funcionarios, id, nome.isEmpty() ? id : nome);
+    }
 
+    private static JsonObject registrarFuncionario(Map<String, JsonObject> funcionarios, String id, String nome) {
         return funcionarios.computeIfAbsent(id, ignorado -> {
             JsonObject funcionario = new JsonObject();
             funcionario.addProperty("id", id);
@@ -400,10 +394,15 @@ public class JiraClient {
     }
 
     private JsonElement consultarJira(String caminho, JsonObject corpo) throws IOException, InterruptedException {
-        HttpRequest.Builder request = HttpRequest.newBuilder(URI.create(JIRA_DOMINIO + "/rest/api/3" + caminho))
+        return consultarJira(caminho, corpo, Duration.ofSeconds(10));
+    }
+
+    private JsonElement consultarJira(String caminho, JsonObject corpo, Duration timeout)
+            throws IOException, InterruptedException {
+        HttpRequest.Builder request = HttpRequest.newBuilder(URI.create(baseApi + caminho))
                 .header("Authorization", authorization)
                 .header("Accept", "application/json")
-                .timeout(Duration.ofSeconds(10));
+                .timeout(timeout);
         if (corpo != null) {
             request.header("Content-Type", "application/json")
                     .POST(HttpRequest.BodyPublishers.ofString(corpo.toString()));
@@ -421,7 +420,12 @@ public class JiraClient {
         private final int status;
 
         private RespostaHttpJira(String caminho, int status) {
-            super(caminho + " retornou HTTP " + status);
+            super(caminho + " retornou HTTP " + status + switch (status) {
+                case 401 -> ". Confira o e-mail da conta, a validade do token e a URL: "
+                        + "tokens com escopo usam JIRA_CLOUD_ID; sem escopo, use JIRA_DOMINIO.";
+                case 403 -> ". Confira as permissões da conta no projeto e os escopos do token.";
+                default -> "";
+            });
             this.status = status;
         }
     }

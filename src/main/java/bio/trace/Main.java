@@ -20,6 +20,7 @@ import java.util.Map;
 
 public class Main {
 
+
     private static final int PORTA = porta();
 
     private static int porta() {
@@ -39,6 +40,11 @@ public class Main {
     private static final String IP_WEB_CHAMADOS = System.getenv("CHAMADOS_WEB_IP");
 
     public static void main(String[] args) throws IOException {
+        System.out.println("DOMINIO: " + System.getenv("JIRA_DOMINIO"));
+        System.out.println("EMAIL: " + System.getenv("JIRA_EMAIL"));
+        System.out.println("TOKEN CONFIGURADO: " +
+                (System.getenv("JIRA_API_TOKEN") != null &&
+                        !System.getenv("JIRA_API_TOKEN").isBlank()));
         HttpServer server = HttpServer.create(new InetSocketAddress(PORTA), 0);
 
 
@@ -113,12 +119,14 @@ public class Main {
             exchange.getResponseHeaders().set("Cache-Control", "no-store");
             JsonObject resultado = new JsonObject();
             try {
-                resultado.add("funcionarios", JIRA.buscarFuncionariosComChamadosConcluidos());
+                resultado.add("funcionarios", JIRA.buscarFuncionariosComChamados());
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 enviarJson(exchange, 503, "{\"erro\":\"Consulta interrompida.\"}");
                 return;
             } catch (IOException | RuntimeException e) {
+                e.printStackTrace();
+
                 System.err.println("Falha ao consultar a eficiência no Jira: " + e.getClass().getSimpleName());
                 enviarJson(exchange, 502, "{\"erro\":\"Não foi possível consultar os chamados no Jira.\"}");
                 return;
