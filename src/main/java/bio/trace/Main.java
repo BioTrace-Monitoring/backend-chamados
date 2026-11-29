@@ -75,10 +75,14 @@ public class Main {
         System.out.println("  GET  /api/dashboard/chamados/em-andamento?inicio=YYYY-MM-DD&fim=YYYY-MM-DD");
         System.out.println("  GET  /api/dashboard/chamados/por-hospital?inicio=YYYY-MM-DD&fim=YYYY-MM-DD");
         System.out.println("  GET  /api/dashboard?responsavel=Nome&inicio=YYYY-MM-DD&fim=YYYY-MM-DD");
-        System.out.println("  GET  /jira/sla/tempo-medio-periodo?inicio=YYYY-MM-DD&fim=YYYY-MM-DD");
-        System.out.println("  GET  /jira/sla/empresa");
+        System.out.println("  GET  /jira/sla/tempo-medio-periodo?inicio=YYYY-MM-DD&fim=YYYY-MM-DD[&sla=MIN]");
+        System.out.println("  GET  /jira/sla/empresa[?sla=MIN]");
+        System.out.println("  GET  /jira/sla/aderencia?inicio=YYYY-MM-DD&fim=YYYY-MM-DD[&sla=MIN]");
         System.out.println("  GET  /jira/sla/tempo-medio-por-hospital?inicio=YYYY-MM-DD&fim=YYYY-MM-DD&sla=60");
         System.out.println("  GET  /jira/rechamada?dias=7&minSegundos=60");
+        System.out.println("  GET  /api/dashboard/equipe/em-andamento[?sla=MIN]");
+        System.out.println("  GET  /api/dashboard/equipe?periodo=hoje|ontem|semanal[&sla=MIN]");
+        System.out.println("  GET  /api/dashboard/equipe?inicio=YYYY-MM-DD&fim=YYYY-MM-DD[&sla=MIN]");
         System.out.println("  GET  /api/dashboard/equipe/em-andamento");
         System.out.println("  GET  /api/dashboard/equipe?periodo=hoje|ontem|semanal");
         System.out.println("  GET  /api/dashboard/equipe?inicio=YYYY-MM-DD&fim=YYYY-MM-DD");
@@ -155,14 +159,15 @@ public class Main {
                       {"metodo":"GET","path":"/api/dashboard/chamados/em-andamento","params":["inicio","fim"]},
                       {"metodo":"GET","path":"/api/dashboard/chamados/por-hospital","params":["inicio","fim"]},
                       {"metodo":"GET","path":"/api/dashboard","params":["responsavel","inicio","fim"]},
-                      {"metodo":"GET","path":"/jira/sla/tempo-medio-periodo","params":["inicio","fim"]},
-                      {"metodo":"GET","path":"/jira/sla/empresa"},
+                      {"metodo":"GET","path":"/jira/sla/tempo-medio-periodo","params":["inicio","fim","sla"],"opcional":"sla"},
+                      {"metodo":"GET","path":"/jira/sla/empresa","params":["sla"],"opcional":"sla"},
+                      {"metodo":"GET","path":"/jira/sla/aderencia","params":["inicio","fim","sla"],"opcional":"sla"},
                       {"metodo":"GET","path":"/jira/sla/tempo-medio-por-hospital","params":["inicio","fim","sla"],"default":"sla=60"},
                       {"metodo":"GET","path":"/jira/rechamada","params":["dias"],"default":"7"},
-                      {"metodo":"GET","path":"/api/dashboard/equipe/em-andamento"},
-                      {"metodo":"GET","path":"/api/dashboard/equipe","params":["periodo"],"default":"periodo=hoje","opcoes":["hoje","ontem","semanal"]},
-                      {"metodo":"GET","path":"/api/dashboard/equipe","params":["inicio","fim"]},
-                      {"metodo":"GET","path":"/api/dashboard/equipe/dia","params":["data"],"default":"data=hoje"}
+                      {"metodo":"GET","path":"/api/dashboard/equipe/em-andamento","params":["sla"],"opcional":"sla"},
+                      {"metodo":"GET","path":"/api/dashboard/equipe","params":["periodo","sla"],"default":"periodo=hoje","opcoes":["hoje","ontem","semanal"],"opcional":"sla"},
+                      {"metodo":"GET","path":"/api/dashboard/equipe","params":["inicio","fim","sla"],"opcional":"sla"},
+                      {"metodo":"GET","path":"/api/dashboard/equipe/dia","params":["data","sla"],"default":"data=hoje","opcional":"sla"}
                     ]
                     """);
             json.add("rotas", rotas);
@@ -222,6 +227,19 @@ public class Main {
             }
         }
         return parametros;
+    }
+
+    /** SLA opcional enviado pelo frontend; null mantém o cálculo padrão. */
+    private static Integer slaOpcional(Map<String, String> params) {
+        String valor = params.get("sla");
+        if (valor == null || valor.isBlank()) {
+            return null;
+        }
+        try {
+            return Integer.valueOf(valor.trim());
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException("SLA inválido: " + valor);
+        }
     }
 
     private static void metodoNaoPermitido(HttpExchange exchange) throws IOException {
@@ -550,12 +568,14 @@ public class Main {
             LocalDate inicio = LocalDate.parse(params.get("inicio"));
             LocalDate fim = LocalDate.parse(params.get("fim"));
 
+            Integer sla = slaOpcional(params);
+
             JsonObject json = new JsonObject();
             json.addProperty("inicio", inicio.toString());
             json.addProperty("fim", fim.toString());
-            json.addProperty("aderenciaSla", JIRA.buscarAderenciaSla(inicio, fim));
-            json.addProperty("qtdAderentes", JIRA.buscarQtdAderenciaSla(inicio, fim));
-            json.addProperty("qtdAtrasos", JIRA.buscarQtdNaoAderenciaSla(inicio, fim));
+            json.addProperty("aderenciaSla", JIRA.buscarAderenciaSla(inicio, fim, sla));
+            json.addProperty("qtdAderentes", JIRA.buscarQtdAderenciaSla(inicio, fim, sla));
+            json.addProperty("qtdAtrasos", JIRA.buscarQtdNaoAderenciaSla(inicio, fim, sla));
 
             enviarJson(exchange, 200, GSON.toJson(json));
         } catch (Exception e) {
@@ -574,7 +594,9 @@ public class Main {
                 metodoNaoPermitido(exchange);
                 return;
             }
-            enviarJson(exchange, 200, GSON.toJson(JIRA.buscarEmAndamentoEquipe()));
+            Map<String, String> params = queryParams(exchange.getRequestURI().getRawQuery());
+            enviarJson(exchange, 200, GSON.toJson(
+                    JIRA.buscarEmAndamentoEquipe(slaOpcional(params))));
         } catch (Exception e) {
             enviarErro(exchange, e);
         } finally {
@@ -627,7 +649,8 @@ public class Main {
             }
 
             enviarJson(exchange, 200,
-                    GSON.toJson(JIRA.buscarDesempenhoEquipe(inicio, fim)));
+                    GSON.toJson(JIRA.buscarDesempenhoEquipe(
+                            inicio, fim, slaOpcional(params))));
         } catch (Exception e) {
             enviarErro(exchange, e);
         } finally {
@@ -727,7 +750,8 @@ public class Main {
             json.addProperty("inicio", inicio.toString());
             json.addProperty("fim", fim.toString());
             json.addProperty("tempoMedioPeriodo", JIRA.calcularTempoMedioAtendimentoPeriodo(inicio, fim));
-            json.addProperty("desvioSla", JIRA.calcularDesvioSla(inicio, fim));
+            json.addProperty("desvioSla", JIRA.calcularDesvioSla(
+                    inicio, fim, slaOpcional(params)));
 
             enviarJson(exchange, 200, GSON.toJson(json));
         } catch (Exception e) {
@@ -785,8 +809,12 @@ public class Main {
                 return;
             }
 
+            Map<String, String> params = queryParams(exchange.getRequestURI().getRawQuery());
+            Integer sla = slaOpcional(params);
+
             JsonObject json = new JsonObject();
-            json.addProperty("slaMinutos", JIRA.calcularSlaEmpresa());
+            json.addProperty("slaMinutos", sla == null
+                    ? JIRA.calcularSlaEmpresa() : sla.doubleValue());
             enviarJson(exchange, 200, GSON.toJson(json));
         } catch (Exception e) {
             enviarErro(exchange, e);

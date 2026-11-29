@@ -710,10 +710,15 @@ public class JiraClient {
 
     public Double buscarAderenciaSla(LocalDate inicio, LocalDate fim)
             throws IOException, InterruptedException {
+        return buscarAderenciaSla(inicio, fim, null);
+    }
+
+    public Double buscarAderenciaSla(LocalDate inicio, LocalDate fim, Integer slaInformado)
+            throws IOException, InterruptedException {
 
         JsonArray chamados = buscarTodosChamadosPeriodo(inicio, fim);
 
-        int slaMinutos = calcularSlaEmpresa().intValue();
+        int slaMinutos = resolverSla(slaInformado).intValue();
 
         int totalChamados = 0;
         int chamadosDentroSla = 0;
@@ -746,10 +751,15 @@ public class JiraClient {
 
     public Integer buscarQtdAderenciaSla(LocalDate inicio, LocalDate fim)
             throws IOException, InterruptedException {
+        return buscarQtdAderenciaSla(inicio, fim, null);
+    }
+
+    public Integer buscarQtdAderenciaSla(LocalDate inicio, LocalDate fim, Integer slaInformado)
+            throws IOException, InterruptedException {
 
         JsonArray chamados = buscarTodosChamadosPeriodo(inicio, fim);
 
-        int slaMinutos = calcularSlaEmpresa().intValue();
+        int slaMinutos = resolverSla(slaInformado).intValue();
 
         int chamadosDentroSla = 0;
 
@@ -772,9 +782,15 @@ public class JiraClient {
     }
 
 
-    public Double calcularDesvioSla(LocalDate inicio, LocalDate fim) throws IOException, InterruptedException {
+    public Double calcularDesvioSla(LocalDate inicio, LocalDate fim)
+            throws IOException, InterruptedException {
+        return calcularDesvioSla(inicio, fim, null);
+    }
 
-        Double sla = calcularSlaEmpresa();
+    public Double calcularDesvioSla(LocalDate inicio, LocalDate fim, Integer slaInformado)
+            throws IOException, InterruptedException {
+
+        Double sla = resolverSla(slaInformado);
         Double tempoMedio = calcularTempoMedioAtendimentoTotal();
 
         return tempoMedio - sla;
@@ -802,10 +818,16 @@ public class JiraClient {
 
     public Integer buscarQtdNaoAderenciaSla(LocalDate inicio, LocalDate fim)
             throws IOException, InterruptedException {
+        return buscarQtdNaoAderenciaSla(inicio, fim, null);
+    }
+
+    public Integer buscarQtdNaoAderenciaSla(
+            LocalDate inicio, LocalDate fim, Integer slaInformado)
+            throws IOException, InterruptedException {
 
         JsonArray chamados = buscarTodosChamadosPeriodo(inicio, fim);
 
-        int slaMinutos = calcularSlaEmpresa().intValue();
+        int slaMinutos = resolverSla(slaInformado).intValue();
 
         int chamadosForaSla = 0;
 
@@ -830,6 +852,22 @@ public class JiraClient {
 
     public Double calcularSlaEmpresa() throws IOException, InterruptedException {
         return calcularSla(buscarTodosChamados());
+    }
+
+    /** SLA enviado pelo frontend tem prioridade; sem ele mantém o cálculo padrão. */
+    private Double resolverSla(Integer slaInformado)
+            throws IOException, InterruptedException {
+        if (slaInformado == null) {
+            return calcularSlaEmpresa();
+        }
+        return validarSlaInformado(slaInformado);
+    }
+
+    private static double validarSlaInformado(Integer slaInformado) {
+        if (slaInformado <= 0) {
+            throw new IllegalArgumentException("O SLA em minutos deve ser maior que zero.");
+        }
+        return slaInformado;
     }
 
     /** SLA (média + desvio + 10 min) calculado apenas com os chamados do período. */
@@ -892,6 +930,12 @@ public class JiraClient {
      */
     public JsonObject buscarDesempenhoEquipe(LocalDate inicio, LocalDate fim)
             throws IOException, InterruptedException, SQLException {
+        return buscarDesempenhoEquipe(inicio, fim, null);
+    }
+
+    public JsonObject buscarDesempenhoEquipe(
+            LocalDate inicio, LocalDate fim, Integer slaInformado)
+            throws IOException, InterruptedException, SQLException {
 
         validarPeriodo(inicio, fim);
 
@@ -910,15 +954,13 @@ public class JiraClient {
             JsonObject campos = issue.getAsJsonObject("fields");
 
             JsonObject assignee = campos.getAsJsonObject("assignee");
-            if (assignee == null || assignee.isJsonNull()) {
-                continue;
+            String accountId = assignee == null || assignee.isJsonNull()
+                    ? "" : texto(assignee, "accountId");
+            if (!accountId.isEmpty()) {
+                String nome = texto(assignee, "displayName");
+                nomePorAccountId.putIfAbsent(accountId, nome.isEmpty() ? accountId : nome);
             }
-            String accountId = texto(assignee, "accountId");
-            if (accountId.isEmpty()) {
-                continue;
-            }
-            String nome = texto(assignee, "displayName");
-            nomePorAccountId.putIfAbsent(accountId, nome.isEmpty() ? accountId : nome);
+            // Mesmo sem responsável o chamado entra na lista para fechar a contagem do dia.
 
             JsonObject limpo = limparChamado(item, agora);
             String titulo = texto(campos, "summary");
@@ -932,6 +974,9 @@ public class JiraClient {
                     extrairAparelho(titulo),
                     limpo.get("aberto").getAsBoolean()
                             && limpo.get("emAndamento").getAsBoolean(),
+                    limpo.get("aberto").getAsBoolean()
+                            && limpo.get("pendente").getAsBoolean(),
+                    limpo.get("concluido").getAsBoolean(),
                     criado,
                     atualizado,
                     nuloOuAusente(campos, "resolutiondate")
@@ -939,7 +984,7 @@ public class JiraClient {
                     limpo.get("tempoMinutos").getAsLong()));
         }
 
-        // SLA do período: média + desvio dos atendimentos fechados no período + folga.
+        // SLA geral do período, usado como referência quando não há SLA informado.
         List<Long> minutosFechadosNoPeriodo = new ArrayList<>();
         for (ChamadoEquipe chamado : chamados) {
             if (chamado.resolvido != null
@@ -947,36 +992,57 @@ public class JiraClient {
                 minutosFechadosNoPeriodo.add(chamado.tempoMinutos);
             }
         }
-        double sla = calcularSla(minutosFechadosNoPeriodo);
-        int slaMinutos = (int) sla;
+        double sla = slaInformado == null
+                ? calcularSla(minutosFechadosNoPeriodo)
+                : validarSlaInformado(slaInformado);
+
+        int totalCriadosPeriodo = 0;
+        int totalSemResponsavel = 0;
 
         Map<String, Integer> totalPorResponsavel = new HashMap<>();
-        Map<String, Integer> atendidosPorResponsavel = new HashMap<>();
-        Map<String, Integer> dentroSlaPorResponsavel = new HashMap<>();
+        Map<String, Integer> concluidosPorResponsavel = new HashMap<>();
+        Map<String, Integer> emAndamentoPorResponsavel = new HashMap<>();
+        Map<String, Integer> pendentesPorResponsavel = new HashMap<>();
+        Map<String, List<Long>> minutosConcluidosPorResponsavel = new HashMap<>();
 
         for (ChamadoEquipe chamado : chamados) {
-            boolean criadoNoPeriodo = noPeriodo(
-                    chamado.criado.toLocalDate(), inicio, fimExclusivo);
-            boolean fechadoNoPeriodo = chamado.resolvido != null && noPeriodo(
-                    chamado.resolvido.toLocalDate(), inicio, fimExclusivo);
-            if (!criadoNoPeriodo && !fechadoNoPeriodo) {
+            // Base única: criados no período, igual a /api/dashboard/chamados/total.
+            if (!noPeriodo(chamado.criado.toLocalDate(), inicio, fimExclusivo)) {
+                continue;
+            }
+            totalCriadosPeriodo++;
+
+            if (chamado.accountId.isEmpty()) {
+                totalSemResponsavel++;
                 continue;
             }
 
             totalPorResponsavel.merge(chamado.accountId, 1, Integer::sum);
 
-            if (fechadoNoPeriodo) {
-                atendidosPorResponsavel.merge(chamado.accountId, 1, Integer::sum);
-                if (chamado.tempoMinutos <= slaMinutos) {
-                    dentroSlaPorResponsavel.merge(chamado.accountId, 1, Integer::sum);
-                }
+            // Em andamento e pendentes ficam no total, mas não contam como concluídos.
+            if (chamado.emAndamento) {
+                emAndamentoPorResponsavel.merge(chamado.accountId, 1, Integer::sum);
+            }
+            if (chamado.pendente) {
+                pendentesPorResponsavel.merge(chamado.accountId, 1, Integer::sum);
+            }
+
+            boolean fechadoNoPeriodo = chamado.resolvido != null
+                    && noPeriodo(chamado.resolvido.toLocalDate(), inicio, fimExclusivo);
+            if (chamado.concluido || fechadoNoPeriodo) {
+                concluidosPorResponsavel.merge(chamado.accountId, 1, Integer::sum);
+                minutosConcluidosPorResponsavel
+                        .computeIfAbsent(chamado.accountId, chave -> new ArrayList<>())
+                        .add(chamado.tempoMinutos);
             }
         }
 
         // Mesma regra de calcularTaxaRechamada: mesmo aparelho/tipo, até 7 dias
-        // do anterior e no mínimo 60 s entre as criações. A JQL já vem ordenada.
+        // do anterior e no mínimo 60 s entre as criações. Sem filtro de período,
+        // para bater com o total de /jira/rechamada.
         Map<String, OffsetDateTime> ultimaCriacaoPorGrupo = new HashMap<>();
         Map<String, Integer> rechamadasPorResponsavel = new HashMap<>();
+        int totalRechamadas = 0;
 
         for (ChamadoEquipe chamado : chamados) {
             String aparelho = extrairAparelho(chamado.titulo);
@@ -988,13 +1054,13 @@ public class JiraClient {
             String grupo = aparelho + "|" + tipo;
             OffsetDateTime anterior = ultimaCriacaoPorGrupo.get(grupo);
             if (anterior != null) {
-                boolean criadoNoPeriodo = noPeriodo(
-                        chamado.criado.toLocalDate(), inicio, fimExclusivo);
                 long segundos = Duration.between(anterior, chamado.criado).getSeconds();
-                if (criadoNoPeriodo
-                        && segundos >= 60
+                if (segundos >= 60
                         && ChronoUnit.DAYS.between(anterior, chamado.criado) <= 7) {
-                    rechamadasPorResponsavel.merge(chamado.accountId, 1, Integer::sum);
+                    totalRechamadas++;
+                    if (!chamado.accountId.isEmpty()) {
+                        rechamadasPorResponsavel.merge(chamado.accountId, 1, Integer::sum);
+                    }
                 }
             }
             ultimaCriacaoPorGrupo.put(grupo, chamado.criado);
@@ -1014,12 +1080,27 @@ public class JiraClient {
         for (Map.Entry<String, String> entrada : nomePorAccountId.entrySet()) {
             String accountId = entrada.getKey();
             int total = totalPorResponsavel.getOrDefault(accountId, 0);
-            int atendidos = atendidosPorResponsavel.getOrDefault(accountId, 0);
-            int dentroSla = dentroSlaPorResponsavel.getOrDefault(accountId, 0);
+            int concluidos = concluidosPorResponsavel.getOrDefault(accountId, 0);
+            int qtdEmAndamento = emAndamentoPorResponsavel.getOrDefault(accountId, 0);
+            int qtdPendentes = pendentesPorResponsavel.getOrDefault(accountId, 0);
             int rechamadas = rechamadasPorResponsavel.getOrDefault(accountId, 0);
 
+            // SLA individual: média + desvio dos concluídos dele no período + 10 min.
+            List<Long> minutosConcluidos = minutosConcluidosPorResponsavel
+                    .getOrDefault(accountId, new ArrayList<>());
+            double slaFuncionario = calcularSla(minutosConcluidos);
+            double slaEfetivo = slaInformado == null ? slaFuncionario : sla;
+            int slaEfetivoMinutos = (int) slaEfetivo;
+
+            int dentroSla = 0;
+            for (long minutos : minutosConcluidos) {
+                if (minutos <= slaEfetivoMinutos) {
+                    dentroSla++;
+                }
+            }
+
             double aproveitamento = total == 0 ? 0.0
-                    : Math.round((double) atendidos / total * 1000) / 10.0;
+                    : Math.round((double) concluidos / total * 1000) / 10.0;
             String statusPlantao = total == 0 ? "SEM CHAMADOS"
                     : aproveitamento >= 80.0 ? "OK"
                     : aproveitamento >= 50.0 ? "ATENÇÃO" : "CRÍTICO";
@@ -1028,13 +1109,19 @@ public class JiraClient {
             item.addProperty("nome", entrada.getValue());
             item.addProperty("accountId", accountId);
             item.addProperty("totalChamados", total);
-            item.addProperty("qtdAtendidos", atendidos);
-            item.addProperty("aderenciaSla", atendidos == 0 ? 0.0
-                    : Math.round((double) dentroSla / atendidos * 1000) / 10.0);
+            item.addProperty("totalPlantao", total);
+            item.addProperty("qtdConcluidos", concluidos);
+            item.addProperty("qtdAtendidos", concluidos);
+            item.addProperty("qtdEmAndamento", qtdEmAndamento);
+            item.addProperty("qtdPendentes", qtdPendentes);
+            item.addProperty("slaFuncionarioMinutos", Math.round(slaFuncionario * 10) / 10.0);
+            item.addProperty("slaMinutos", Math.round(slaEfetivo * 10) / 10.0);
+            item.addProperty("aderenciaSla", concluidos == 0 ? 0.0
+                    : Math.round((double) dentroSla / concluidos * 1000) / 10.0);
             item.addProperty("qtdDentroSla", dentroSla);
             item.addProperty("qtdRechamadas", rechamadas);
             item.addProperty("statusPlantao", statusPlantao);
-            item.addProperty("statusPlantaoRatio", atendidos + "/" + total);
+            item.addProperty("statusPlantaoRatio", concluidos + "/" + total);
             item.addProperty("aproveitamentoPercentual", aproveitamento);
 
             // Cada pessoa tem no máximo um WIP: o mais recentemente atualizado.
@@ -1079,6 +1166,9 @@ public class JiraClient {
         JsonObject resultado = new JsonObject();
         resultado.addProperty("inicio", inicio.toString());
         resultado.addProperty("fim", fim.toString());
+        resultado.addProperty("totalChamadosPeriodo", totalCriadosPeriodo);
+        resultado.addProperty("totalSemResponsavel", totalSemResponsavel);
+        resultado.addProperty("totalRechamadas", totalRechamadas);
         resultado.addProperty("slaPeriodoMinutos", Math.round(sla * 10) / 10.0);
         resultado.add("funcionarios", lista);
         return resultado;
@@ -1087,23 +1177,40 @@ public class JiraClient {
     /** Lista de funcionários de um período, sem os metadados do SLA. */
     public JsonArray buscarDesempenhoEquipePeriodo(LocalDate inicio, LocalDate fim)
             throws IOException, InterruptedException, SQLException {
-        return buscarDesempenhoEquipe(inicio, fim).getAsJsonArray("funcionarios");
+        return buscarDesempenhoEquipePeriodo(inicio, fim, null);
+    }
+
+    public JsonArray buscarDesempenhoEquipePeriodo(
+            LocalDate inicio, LocalDate fim, Integer slaInformado)
+            throws IOException, InterruptedException, SQLException {
+        return buscarDesempenhoEquipe(inicio, fim, slaInformado)
+                .getAsJsonArray("funcionarios");
     }
 
     public JsonArray buscarDesempenhoEquipeDia(LocalDate dia)
             throws IOException, InterruptedException, SQLException {
+        return buscarDesempenhoEquipeDia(dia, null);
+    }
+
+    public JsonArray buscarDesempenhoEquipeDia(LocalDate dia, Integer slaInformado)
+            throws IOException, InterruptedException, SQLException {
         if (dia == null) {
             throw new IllegalArgumentException("Informe a data do plantão.");
         }
-        return buscarDesempenhoEquipePeriodo(dia, dia);
+        return buscarDesempenhoEquipePeriodo(dia, dia, slaInformado);
     }
 
     /** Quem está com chamado em andamento agora e em qual hospital. */
     public JsonObject buscarEmAndamentoEquipe()
             throws IOException, InterruptedException, SQLException {
+        return buscarEmAndamentoEquipe(null);
+    }
+
+    public JsonObject buscarEmAndamentoEquipe(Integer slaInformado)
+            throws IOException, InterruptedException, SQLException {
 
         LocalDate hoje = LocalDate.now();
-        JsonObject completo = buscarDesempenhoEquipe(hoje, hoje);
+        JsonObject completo = buscarDesempenhoEquipe(hoje, hoje, slaInformado);
         JsonArray funcionarios = new JsonArray();
 
         for (JsonElement elemento : completo.getAsJsonArray("funcionarios")) {
@@ -1119,6 +1226,9 @@ public class JiraClient {
         JsonObject resultado = new JsonObject();
         resultado.addProperty("dia", hoje.toString());
         resultado.add("slaPeriodoMinutos", completo.get("slaPeriodoMinutos"));
+        resultado.add("totalChamadosPeriodo", completo.get("totalChamadosPeriodo"));
+        resultado.add("totalSemResponsavel", completo.get("totalSemResponsavel"));
+        resultado.add("totalRechamadas", completo.get("totalRechamadas"));
         resultado.addProperty("totalEmAndamento", funcionarios.size());
         resultado.add("funcionarios", funcionarios);
         return resultado;
@@ -1293,20 +1403,24 @@ public class JiraClient {
         final String titulo;
         final String aparelho;
         final boolean emAndamento;
+        final boolean pendente;
+        final boolean concluido;
         final OffsetDateTime criado;
         final OffsetDateTime atualizado;
         final OffsetDateTime resolvido;
         final long tempoMinutos;
 
         ChamadoEquipe(String chave, String accountId, String titulo, String aparelho,
-                      boolean emAndamento, OffsetDateTime criado,
-                      OffsetDateTime atualizado, OffsetDateTime resolvido,
-                      long tempoMinutos) {
+                      boolean emAndamento, boolean pendente, boolean concluido,
+                      OffsetDateTime criado, OffsetDateTime atualizado,
+                      OffsetDateTime resolvido, long tempoMinutos) {
             this.chave = chave;
             this.accountId = accountId;
             this.titulo = titulo;
             this.aparelho = aparelho;
             this.emAndamento = emAndamento;
+            this.pendente = pendente;
+            this.concluido = concluido;
             this.criado = criado;
             this.atualizado = atualizado;
             this.resolvido = resolvido;
