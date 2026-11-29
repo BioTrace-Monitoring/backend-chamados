@@ -10,6 +10,7 @@ import com.sun.net.httpserver.HttpServer;
 
 import java.io.IOException;
 import java.io.OutputStream;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
@@ -34,6 +35,8 @@ public class Main {
     }
     private static final Gson GSON = new Gson();
     private static final JiraClient JIRA = new JiraClient();
+    private static final String ROTA_CHAMADOS_JIRA = "/jira/chamados";
+    private static final String IP_WEB_CHAMADOS = System.getenv("CHAMADOS_WEB_IP");
 
     public static void main(String[] args) throws IOException {
         HttpServer server = HttpServer.create(new InetSocketAddress(PORTA), 0);
@@ -50,6 +53,7 @@ public class Main {
         server.createContext("/api/dashboard/equipe/em-andamento", Main::emAndamentoEquipe);
         server.createContext("/api/dashboard/equipe", Main::desempenhoEquipe);
         server.createContext("/api/dashboard/equipe/dia", Main::desempenhoEquipe);
+        server.createContext(ROTA_CHAMADOS_JIRA, Main::chamadosEficiencia);
         server.createContext(
                 "/api/dashboard/chamados/abertos",
                 Main::totalAbertosPorPeriodo
@@ -79,6 +83,50 @@ public class Main {
         System.out.println("  GET  /api/dashboard/equipe/em-andamento[?sla=MIN]");
         System.out.println("  GET  /api/dashboard/equipe?periodo=hoje|ontem|semanal[&sla=MIN]");
         System.out.println("  GET  /api/dashboard/equipe?inicio=YYYY-MM-DD&fim=YYYY-MM-DD[&sla=MIN]");
+        System.out.println("  GET  /api/dashboard/equipe/em-andamento");
+        System.out.println("  GET  /api/dashboard/equipe?periodo=hoje|ontem|semanal");
+        System.out.println("  GET  /api/dashboard/equipe?inicio=YYYY-MM-DD&fim=YYYY-MM-DD");
+        System.out.println("  GET  " + ROTA_CHAMADOS_JIRA);
+    }
+
+    private static void chamadosEficiencia(HttpExchange exchange) throws IOException {
+        try {
+            if (!ROTA_CHAMADOS_JIRA.equals(exchange.getRequestURI().getRawPath())) {
+                enviarJson(exchange, 404, "{\"erro\":\"Rota de chamados não encontrada.\"}");
+                return;
+            }
+
+            InetAddress origem = exchange.getRemoteAddress().getAddress();
+            boolean acessoPermitido = IP_WEB_CHAMADOS == null || IP_WEB_CHAMADOS.isBlank()
+                    ? origem.isLoopbackAddress()
+                    : origem.getHostAddress().equals(IP_WEB_CHAMADOS.trim());
+            if (!acessoPermitido) {
+                enviarJson(exchange, 403, "{\"erro\":\"Origem não autorizada.\"}");
+                return;
+            }
+            if (!"GET".equalsIgnoreCase(exchange.getRequestMethod())) {
+                exchange.getResponseHeaders().set("Allow", "GET");
+                metodoNaoPermitido(exchange);
+                return;
+            }
+
+            exchange.getResponseHeaders().set("Cache-Control", "no-store");
+            JsonObject resultado = new JsonObject();
+            try {
+                resultado.add("funcionarios", JIRA.buscarFuncionariosComChamadosConcluidos());
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                enviarJson(exchange, 503, "{\"erro\":\"Consulta interrompida.\"}");
+                return;
+            } catch (IOException | RuntimeException e) {
+                System.err.println("Falha ao consultar a eficiência no Jira: " + e.getClass().getSimpleName());
+                enviarJson(exchange, 502, "{\"erro\":\"Não foi possível consultar os chamados no Jira.\"}");
+                return;
+            }
+            enviarJson(exchange, 200, resultado.toString());
+        } finally {
+            exchange.close();
+        }
     }
 
     /** GET / — health check com a lista de rotas disponíveis. */

@@ -6,6 +6,7 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import com.google.gson.JsonPrimitive;
 
 import java.io.IOException;
 import java.net.URI;
@@ -17,14 +18,17 @@ import java.nio.charset.StandardCharsets;
 import java.sql.SQLException;
 import java.text.Normalizer;
 import java.time.Duration;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -40,6 +44,7 @@ public class JiraClient {
     private static final String JIRA_PROJECT = envOuPadrao("JIRA_PROJECT", "IB");
 
     private static final Pattern BRACKET = Pattern.compile("\\[([^\\]]+)\\]");
+    private static final Pattern LABEL_HOSPITAL = Pattern.compile("hospital-([0-9]{1,16})");
     private static final Pattern TIMESTAMP_FINAL =
             Pattern.compile("\\s+-\\s+\\d{2}/\\d{2}/\\d{4}\\s+\\d{2}:\\d{2}:\\d{2}\\s*$");
 
@@ -216,6 +221,209 @@ public class JiraClient {
         }
 
         return chamadosLimpos;
+    }
+
+    public JsonArray buscarFuncionariosComChamadosConcluidos() throws IOException, InterruptedException {
+        Map<String, JsonObject> funcionarios = new LinkedHashMap<>();
+        String projeto = URLEncoder.encode(JIRA_PROJECT, StandardCharsets.UTF_8);
+        for (JsonElement usuario : buscarUsuariosAtribuiveis(projeto)) {
+            registrarFuncionario(funcionarios, usuario.getAsJsonObject());
+        }
+
+        String campoHospital = envOuPadrao("JIRA_CAMPO_HOSPITAL_ID", "");
+        if (!campoHospital.isEmpty() && !campoHospital.matches("customfield_[0-9]+")) {
+            throw new IllegalStateException("JIRA_CAMPO_HOSPITAL_ID deve ser um ID customfield do Jira.");
+        }
+        OffsetDateTime agora = OffsetDateTime.now(ZoneOffset.UTC);
+        OffsetDateTime limite = agora.minusMonths(12);
+        // A JQL interpreta datas no fuso do Jira; o recorte exato é feito abaixo.
+        String jql = "project = " + JIRA_PROJECT + " AND assignee IS NOT EMPTY"
+                + " AND statusCategory = Done AND resolutiondate >= '" + limite.toLocalDate().minusDays(1)
+                + "' ORDER BY resolutiondate DESC";
+        String campos = "summary,assignee,resolutiondate,labels" + (campoHospital.isEmpty() ? "" : "," + campoHospital);
+        Map<String, JsonObject> chamados = new LinkedHashMap<>();
+        for (JsonElement item : buscarIssues(jql, campos)) {
+            JsonObject issue = item.getAsJsonObject();
+            JsonObject dados = issue.getAsJsonObject("fields");
+            if (nuloOuAusente(dados, "assignee") || nuloOuAusente(dados, "resolutiondate")) continue;
+
+            OffsetDateTime resolvido = parseDataJira(texto(dados, "resolutiondate"));
+            if (resolvido.isBefore(limite) || resolvido.isAfter(agora)) continue;
+            JsonObject funcionario = registrarFuncionario(funcionarios, dados.getAsJsonObject("assignee"));
+            if (funcionario == null) continue;
+
+            JsonObject chamado = new JsonObject();
+            chamado.addProperty("id", texto(issue, "key"));
+            String equipamento = extrairAparelho(texto(dados, "summary"));
+            if (!equipamento.isEmpty() && !equipamento.toLowerCase(Locale.ROOT).startsWith("alerta")) {
+                chamado.addProperty("equipamento", equipamento);
+            }
+            JsonElement labels = dados.get("labels");
+            Long hospitalId = idDasLabels(labels, LABEL_HOSPITAL);
+            JsonElement hospital = dados.get(campoHospital);
+            if (hospital != null && hospital.isJsonPrimitive()) {
+                try {
+                    long numero = hospital.getAsBigDecimal().longValueExact();
+                    if (numero > 0 && numero <= 9_007_199_254_740_991L) {
+                        hospitalId = numero;
+                    }
+                } catch (NumberFormatException | ArithmeticException ignorada) {
+                    // Mantém o ID da etiqueta quando o campo personalizado for inválido.
+                }
+            }
+            if (hospitalId != null) chamado.addProperty("hospitalId", hospitalId);
+            chamado.addProperty("resolvidoEm", resolvido.toString());
+            chamados.put(texto(issue, "id"), chamado);
+            funcionario.getAsJsonArray("chamados").add(chamado);
+        }
+
+        Map<String, Instant> inicios = buscarPrimeirasTransicoesEmAndamento(new ArrayList<>(chamados.keySet()));
+        chamados.forEach((issueId, chamado) -> {
+            Instant inicio = inicios.get(issueId);
+            chamado.addProperty("inicioAtendimento", inicio == null ? null : inicio.toString());
+        });
+
+        JsonArray resultado = new JsonArray();
+        funcionarios.values().forEach(resultado::add);
+        return resultado;
+    }
+
+    private static Long idDasLabels(JsonElement labels, Pattern padrao) {
+        if (labels == null || !labels.isJsonArray()) return null;
+        Long id = null;
+        for (JsonElement label : labels.getAsJsonArray()) {
+            if (!label.isJsonPrimitive() || !label.getAsJsonPrimitive().isString()) continue;
+            Matcher resultado = padrao.matcher(label.getAsString());
+            if (!resultado.matches()) continue;
+            long candidato = Long.parseLong(resultado.group(1));
+            if (candidato <= 0 || candidato > 9_007_199_254_740_991L) continue;
+            if (id != null && id != candidato) return null;
+            id = candidato;
+        }
+        return id;
+    }
+
+    private JsonArray buscarUsuariosAtribuiveis(String projeto) throws IOException, InterruptedException {
+        // A busca cobre até o milésimo usuário do Jira antes de filtrar pelo projeto.
+        try {
+            return consultarJira("/user/assignable/multiProjectSearch?projectKeys="
+                    + projeto + "&maxResults=1000", null).getAsJsonArray();
+        } catch (RespostaHttpJira e) {
+            if (e.status != 403 && e.status != 404) throw e;
+        }
+
+        JsonArray usuarios;
+        try {
+            usuarios = consultarJira("/user/assignable/search?project="
+                    + projeto + "&maxResults=1000", null).getAsJsonArray();
+        } catch (RespostaHttpJira e) {
+            if (e.status != 403 && e.status != 404) throw e;
+            // Se só a listagem estiver indisponível, a busca dos chamados ainda identifica seus responsáveis.
+            verificarAcessoAoProjeto(projeto);
+            return new JsonArray();
+        }
+        // A listagem pode responder vazia quando a conta não tem acesso.
+        if (usuarios.isEmpty()) verificarAcessoAoProjeto(projeto);
+        return usuarios;
+    }
+
+    private void verificarAcessoAoProjeto(String projeto) throws IOException, InterruptedException {
+        consultarJira("/myself", null);
+        consultarJira("/project/" + projeto, null);
+        System.err.println("Jira: autenticação e acesso ao projeto confirmados.");
+    }
+
+    private static JsonObject registrarFuncionario(Map<String, JsonObject> funcionarios, JsonObject usuario) {
+        String id = texto(usuario, "accountId");
+        String nome = texto(usuario, "displayName").trim();
+        String tipo = texto(usuario, "accountType");
+        if (id.isBlank() || nome.isEmpty() || (!tipo.isEmpty() && !"atlassian".equals(tipo))) return null;
+
+        return funcionarios.computeIfAbsent(id, ignorado -> {
+            JsonObject funcionario = new JsonObject();
+            funcionario.addProperty("id", id);
+            funcionario.addProperty("nome", nome);
+            funcionario.add("chamados", new JsonArray());
+            return funcionario;
+        });
+    }
+
+    private Map<String, Instant> buscarPrimeirasTransicoesEmAndamento(List<String> ids)
+            throws IOException, InterruptedException {
+        Map<String, Instant> inicios = new HashMap<>();
+        for (int posicao = 0; posicao < ids.size(); posicao += 1000) {
+            JsonArray lote = new JsonArray();
+            ids.subList(posicao, Math.min(posicao + 1000, ids.size())).forEach(lote::add);
+            JsonArray campos = new JsonArray();
+            campos.add("status");
+            JsonObject corpo = new JsonObject();
+            corpo.add("issueIdsOrKeys", lote);
+            corpo.add("fieldIds", campos);
+            corpo.addProperty("maxResults", 100);
+
+            String token;
+            Set<String> tokensVistos = new HashSet<>();
+            do {
+                JsonObject pagina = consultarJira("/changelog/bulkfetch", corpo).getAsJsonObject();
+                for (JsonElement valor : pagina.getAsJsonArray("issueChangeLogs")) {
+                    JsonObject log = valor.getAsJsonObject();
+                    String issueId = texto(log, "issueId");
+                    for (JsonElement evento : log.getAsJsonArray("changeHistories")) {
+                        JsonObject historico = evento.getAsJsonObject();
+                        for (JsonElement item : historico.getAsJsonArray("items")) {
+                            JsonObject alteracao = item.getAsJsonObject();
+                            String destino = normalizar(texto(alteracao, "toString"));
+                            if (("status".equals(texto(alteracao, "fieldId"))
+                                    || "status".equals(texto(alteracao, "field")))
+                                    && ("em andamento".equals(destino) || "in progress".equals(destino)
+                                    || "work in progress".equals(destino))) {
+                                Instant data = parseDataHistorico(historico.getAsJsonPrimitive("created"));
+                                inicios.merge(issueId, data, (a, b) -> a.isBefore(b) ? a : b);
+                            }
+                        }
+                    }
+                }
+                token = texto(pagina, "nextPageToken");
+                if (!token.isBlank()) {
+                    if (!tokensVistos.add(token)) throw new IOException("Paginação repetida no histórico do Jira.");
+                    corpo.addProperty("nextPageToken", token);
+                }
+            } while (!token.isBlank());
+        }
+        return inicios;
+    }
+
+    private static Instant parseDataHistorico(JsonPrimitive criado) {
+        if (!criado.isNumber()) return parseDataJira(criado.getAsString()).toInstant();
+        long epoch = criado.getAsLong();
+        return epoch >= 100_000_000_000L ? Instant.ofEpochMilli(epoch) : Instant.ofEpochSecond(epoch);
+    }
+
+    private JsonElement consultarJira(String caminho, JsonObject corpo) throws IOException, InterruptedException {
+        HttpRequest.Builder request = HttpRequest.newBuilder(URI.create(JIRA_DOMINIO + "/rest/api/3" + caminho))
+                .header("Authorization", authorization)
+                .header("Accept", "application/json")
+                .timeout(Duration.ofSeconds(10));
+        if (corpo != null) {
+            request.header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString(corpo.toString()));
+        }
+        HttpResponse<String> response = httpClient.send(request.build(), HttpResponse.BodyHandlers.ofString());
+        if (response.statusCode() != 200) {
+            RespostaHttpJira erro = new RespostaHttpJira(caminho.split("\\?", 2)[0], response.statusCode());
+            System.err.println("Jira: " + erro.getMessage());
+            throw erro;
+        }
+        return JsonParser.parseString(response.body());
+    }
+
+    private static final class RespostaHttpJira extends IOException {
+        private final int status;
+
+        private RespostaHttpJira(String caminho, int status) {
+            super(caminho + " retornou HTTP " + status);
+            this.status = status;
+        }
     }
 
     /**
