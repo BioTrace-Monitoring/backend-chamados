@@ -795,7 +795,7 @@ public class JiraClient {
             throws IOException, InterruptedException {
 
         Double sla = resolverSla(slaInformado);
-        Double tempoMedio = calcularTempoMedioAtendimentoTotal();
+        Double tempoMedio = calcularTempoMedioAtendimentoPeriodo(inicio, fim);
 
         return tempoMedio - sla;
     }
