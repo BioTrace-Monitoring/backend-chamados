@@ -44,7 +44,6 @@ public class JiraClient {
     private static final String JIRA_PROJECT = envOuPadrao("JIRA_PROJECT", "IB");
 
     private static final Pattern BRACKET = Pattern.compile("\\[([^\\]]+)\\]");
-    private static final Pattern LABEL_EQUIPAMENTO = Pattern.compile("equipamento-([0-9]{1,16})(?:-.+)?");
     private static final Pattern LABEL_HOSPITAL = Pattern.compile("hospital-([0-9]{1,16})");
     private static final Pattern TIMESTAMP_FINAL =
             Pattern.compile("\\s+-\\s+\\d{2}/\\d{2}/\\d{4}\\s+\\d{2}:\\d{2}:\\d{2}\\s*$");
@@ -260,8 +259,6 @@ public class JiraClient {
                 chamado.addProperty("equipamento", equipamento);
             }
             JsonElement labels = dados.get("labels");
-            Long equipamentoId = idDasLabels(labels, LABEL_EQUIPAMENTO);
-            if (equipamentoId != null) chamado.addProperty("equipamentoId", equipamentoId);
             Long hospitalId = idDasLabels(labels, LABEL_HOSPITAL);
             JsonElement hospital = dados.get(campoHospital);
             if (hospital != null && hospital.isJsonPrimitive()) {
@@ -283,14 +280,7 @@ public class JiraClient {
         Map<String, Instant> inicios = buscarPrimeirasTransicoesEmAndamento(new ArrayList<>(chamados.keySet()));
         chamados.forEach((issueId, chamado) -> {
             Instant inicio = inicios.get(issueId);
-            Instant fim = OffsetDateTime.parse(texto(chamado, "resolvidoEm")).toInstant();
-            if (inicio == null || inicio.isAfter(fim)) {
-                chamado.add("inicioAtendimento", JsonNull.INSTANCE);
-                chamado.add("tempoAtendimento", JsonNull.INSTANCE);
-            } else {
-                chamado.addProperty("inicioAtendimento", inicio.toString());
-                chamado.addProperty("tempoAtendimento", Math.round(Duration.between(inicio, fim).toMillis() / 60000.0));
-            }
+            chamado.addProperty("inicioAtendimento", inicio == null ? null : inicio.toString());
         });
 
         JsonArray resultado = new JsonArray();
@@ -319,7 +309,7 @@ public class JiraClient {
             return consultarJira("/user/assignable/multiProjectSearch?projectKeys="
                     + projeto + "&maxResults=1000", null).getAsJsonArray();
         } catch (RespostaHttpJira e) {
-            if (e.status != 404) throw e;
+            if (e.status != 403 && e.status != 404) throw e;
         }
 
         JsonArray usuarios;
@@ -327,8 +317,10 @@ public class JiraClient {
             usuarios = consultarJira("/user/assignable/search?project="
                     + projeto + "&maxResults=1000", null).getAsJsonArray();
         } catch (RespostaHttpJira e) {
-            if (e.status == 401 || e.status == 403 || e.status == 404) verificarAcessoAoProjeto(projeto);
-            throw e;
+            if (e.status != 403 && e.status != 404) throw e;
+            // Se só a listagem estiver indisponível, a busca dos chamados ainda identifica seus responsáveis.
+            verificarAcessoAoProjeto(projeto);
+            return new JsonArray();
         }
         // A listagem pode responder vazia quando a conta não tem acesso.
         if (usuarios.isEmpty()) verificarAcessoAoProjeto(projeto);

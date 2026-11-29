@@ -35,7 +35,7 @@ public class Main {
     }
     private static final Gson GSON = new Gson();
     private static final JiraClient JIRA = new JiraClient();
-    private static final int EMPRESA_JIRA = 2;
+    private static final String ROTA_CHAMADOS_JIRA = "/jira/chamados";
     private static final String IP_WEB_CHAMADOS = System.getenv("CHAMADOS_WEB_IP");
 
     public static void main(String[] args) throws IOException {
@@ -53,7 +53,7 @@ public class Main {
         server.createContext("/api/dashboard/equipe/em-andamento", Main::emAndamentoEquipe);
         server.createContext("/api/dashboard/equipe", Main::desempenhoEquipe);
         server.createContext("/api/dashboard/equipe/dia", Main::desempenhoEquipe);
-        server.createContext("/jira/chamados/", Main::chamadosDaEmpresa);
+        server.createContext(ROTA_CHAMADOS_JIRA, Main::chamadosEficiencia);
         server.createContext(
                 "/api/dashboard/chamados/abertos",
                 Main::totalAbertosPorPeriodo
@@ -82,13 +82,13 @@ public class Main {
         System.out.println("  GET  /api/dashboard/equipe/em-andamento");
         System.out.println("  GET  /api/dashboard/equipe?periodo=hoje|ontem|semanal");
         System.out.println("  GET  /api/dashboard/equipe?inicio=YYYY-MM-DD&fim=YYYY-MM-DD");
-        System.out.println("  GET  /jira/chamados/" + EMPRESA_JIRA);
+        System.out.println("  GET  " + ROTA_CHAMADOS_JIRA);
     }
 
-    private static void chamadosDaEmpresa(HttpExchange exchange) throws IOException {
+    private static void chamadosEficiencia(HttpExchange exchange) throws IOException {
         try {
-            if (!("/jira/chamados/" + EMPRESA_JIRA).equals(exchange.getRequestURI().getRawPath())) {
-                enviarJson(exchange, 404, "{\"erro\":\"Integração Jira não encontrada.\"}");
+            if (!ROTA_CHAMADOS_JIRA.equals(exchange.getRequestURI().getRawPath())) {
+                enviarJson(exchange, 404, "{\"erro\":\"Rota de chamados não encontrada.\"}");
                 return;
             }
 
@@ -108,7 +108,6 @@ public class Main {
 
             exchange.getResponseHeaders().set("Cache-Control", "no-store");
             JsonObject resultado = new JsonObject();
-            resultado.addProperty("empresaId", EMPRESA_JIRA);
             try {
                 resultado.add("funcionarios", JIRA.buscarFuncionariosComChamadosConcluidos());
             } catch (InterruptedException e) {
