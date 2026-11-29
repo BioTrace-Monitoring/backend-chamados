@@ -38,23 +38,86 @@ public class Main {
     public static void main(String[] args) throws IOException {
         HttpServer server = HttpServer.create(new InetSocketAddress(PORTA), 0);
 
-        // IMPORTANTE: registrar todas as rotas ANTES de dar start().
-        // O HttpServer escolhe sempre o caminho de maior prefixo, então
-        // /api/dashboard/chamados/total não é engolido por /api/dashboard/chamados.
+
         server.createContext("/api/dashboard/chamados/total", Main::totalPorPeriodo);
-        server.createContext("/api/dashboard/chamados", Main::chamadosPorResponsavel);
+        server.createContext("/api/dashboard/chamados", Main::chamados);
         server.createContext("/api/dashboard", Main::dashboard);
-        server.createContext("/jira/sla/tempo-medio", Main::tempoMedio);
+        server.createContext("/jira/sla/tempo-medio-periodo", Main::tempoMedioPeriodo);
         server.createContext("/jira/sla/empresa", Main::slaEmpresa);
+        server.createContext("/jira/sla/aderencia", Main::slaAderencia);
+        server.createContext("/jira/sla/tempo-medio-por-hospital", Main::tempoMedioPorHospital);
+        server.createContext("/jira/rechamada", Main::rechamada);
+        server.createContext(
+                "/api/dashboard/chamados/abertos",
+                Main::totalAbertosPorPeriodo
+        );
+        server.createContext("/api/dashboard/chamados/concluidos", Main::totalConcluidosPorPeriodo);
+        server.createContext("/api/dashboard/chamados/pendentes", Main::totalPendentesPorPeriodo);
+        server.createContext("/api/dashboard/chamados/em-andamento", Main::totalEmAndamentoPorPeriodo);
+        server.createContext("/api/dashboard/chamados/por-hospital", Main::chamadosPorHospital);
+        server.createContext("/", Main::indice);
 
         server.start();
         System.out.println("Servidor rodando em http://localhost:" + PORTA);
         System.out.println("Rotas:");
         System.out.println("  POST /api/dashboard/chamados");
         System.out.println("  GET  /api/dashboard/chamados/total?inicio=YYYY-MM-DD&fim=YYYY-MM-DD");
+        System.out.println("  GET  /api/dashboard/chamados/concluidos?inicio=YYYY-MM-DD&fim=YYYY-MM-DD");
+        System.out.println("  GET  /api/dashboard/chamados/abertos?inicio=YYYY-MM-DD&fim=YYYY-MM-DD");
+        System.out.println("  GET  /api/dashboard/chamados/pendentes?inicio=YYYY-MM-DD&fim=YYYY-MM-DD");
+        System.out.println("  GET  /api/dashboard/chamados/em-andamento?inicio=YYYY-MM-DD&fim=YYYY-MM-DD");
+        System.out.println("  GET  /api/dashboard/chamados/por-hospital?inicio=YYYY-MM-DD&fim=YYYY-MM-DD");
         System.out.println("  GET  /api/dashboard?responsavel=Nome&inicio=YYYY-MM-DD&fim=YYYY-MM-DD");
-        System.out.println("  GET  /jira/sla/tempo-medio");
+        System.out.println("  GET  /jira/sla/tempo-medio-periodo?inicio=YYYY-MM-DD&fim=YYYY-MM-DD");
         System.out.println("  GET  /jira/sla/empresa");
+        System.out.println("  GET  /jira/sla/tempo-medio-por-hospital?inicio=YYYY-MM-DD&fim=YYYY-MM-DD&sla=60");
+        System.out.println("  GET  /jira/rechamada?dias=7&minSegundos=60");
+    }
+
+    /** GET / — health check com a lista de rotas disponíveis. */
+    private static void indice(HttpExchange exchange) throws IOException {
+        if (!preparar(exchange)) return;
+
+        try {
+            if (!"GET".equalsIgnoreCase(exchange.getRequestMethod())) {
+                metodoNaoPermitido(exchange);
+                return;
+            }
+
+            String caminho = exchange.getRequestURI().getPath();
+            if (caminho != null && !caminho.equals("/") && !caminho.isEmpty()) {
+                enviarJson(exchange, 404, "{\"erro\":\"Rota não encontrada: " + caminho + "\"}");
+                return;
+            }
+
+            JsonObject json = new JsonObject();
+            json.addProperty("servico", "backend-chamados");
+            json.addProperty("status", "ok");
+
+            JsonElement rotas = JsonParser.parseString("""
+                    [
+                      {"metodo":"POST","path":"/api/dashboard/chamados","body":{"responsavel":"Nome"}},
+                      {"metodo":"GET","path":"/api/dashboard/chamados/total","params":["inicio","fim"]},
+                      {"metodo":"GET","path":"/api/dashboard/chamados/concluidos","params":["inicio","fim"]},
+                      {"metodo":"GET","path":"/api/dashboard/chamados/abertos","params":["inicio","fim"]},
+                      {"metodo":"GET","path":"/api/dashboard/chamados/pendentes","params":["inicio","fim"]},
+                      {"metodo":"GET","path":"/api/dashboard/chamados/em-andamento","params":["inicio","fim"]},
+                      {"metodo":"GET","path":"/api/dashboard/chamados/por-hospital","params":["inicio","fim"]},
+                      {"metodo":"GET","path":"/api/dashboard","params":["responsavel","inicio","fim"]},
+                      {"metodo":"GET","path":"/jira/sla/tempo-medio-periodo","params":["inicio","fim"]},
+                      {"metodo":"GET","path":"/jira/sla/empresa"},
+                      {"metodo":"GET","path":"/jira/sla/tempo-medio-por-hospital","params":["inicio","fim","sla"],"default":"sla=60"},
+                      {"metodo":"GET","path":"/jira/rechamada","params":["dias"],"default":"7"}
+                    ]
+                    """);
+            json.add("rotas", rotas);
+
+            enviarJson(exchange, 200, GSON.toJson(json));
+        } catch (Exception e) {
+            enviarErro(exchange, e);
+        } finally {
+            exchange.close();
+        }
     }
 
     /** Configura CORS, responde ao preflight OPTIONS e devolve false se a requisição já foi encerrada. */
@@ -108,6 +171,25 @@ public class Main {
 
     private static void metodoNaoPermitido(HttpExchange exchange) throws IOException {
         exchange.sendResponseHeaders(405, -1);
+    }
+
+    /**
+     * Despacha /api/dashboard/chamados por método HTTP:
+     * GET  -> quantidades por período
+     * POST -> chamados por responsável
+     */
+    private static void chamados(HttpExchange exchange) throws IOException {
+        if (!preparar(exchange)) return;
+
+        String metodo = exchange.getRequestMethod();
+        if ("GET".equalsIgnoreCase(metodo)) {
+            quantidadesPorPeriodo(exchange);
+        } else if ("POST".equalsIgnoreCase(metodo)) {
+            chamadosPorResponsavel(exchange);
+        } else {
+            metodoNaoPermitido(exchange);
+            exchange.close();
+        }
     }
 
     /** POST /api/dashboard/chamados  body: {"responsavel": "Nome"} */
@@ -176,6 +258,258 @@ public class Main {
         }
     }
 
+    private static void totalConcluidosPorPeriodo(HttpExchange exchange) throws IOException {
+        if (!preparar(exchange)) return;
+
+        try {
+            if (!"GET".equalsIgnoreCase(exchange.getRequestMethod())) {
+                metodoNaoPermitido(exchange);
+                return;
+            }
+
+            Map<String, String> params = queryParams(exchange.getRequestURI().getRawQuery());
+            String inicioParam = params.get("inicio");
+            String fimParam = params.get("fim");
+
+            if (inicioParam == null || fimParam == null) {
+                enviarErro(exchange, new IllegalArgumentException(
+                        "Os parâmetros inicio e fim são obrigatórios."
+                ));
+                return;
+            }
+            LocalDate inicio = LocalDate.parse(params.get("inicio"));
+            LocalDate fim = LocalDate.parse(params.get("fim"));
+
+            JsonObject json = new JsonObject();
+            json.addProperty("inicio", inicio.toString());
+            json.addProperty("fim", fim.toString());
+            json.addProperty("totalChamados", JIRA.buscarQuantidadeConcluidos(inicio, fim));
+
+            enviarJson(exchange, 200, GSON.toJson(json));
+        } catch (Exception e) {
+            enviarErro(exchange, e);
+        } finally {
+            exchange.close();
+        }
+    }
+
+    private static void quantidadesPorPeriodo(HttpExchange exchange) throws IOException {
+        if (!preparar(exchange)) return;
+
+        try {
+            if (!"GET".equalsIgnoreCase(exchange.getRequestMethod())) {
+                metodoNaoPermitido(exchange);
+                return;
+            }
+
+            Map<String, String> params = queryParams(exchange.getRequestURI().getRawQuery());
+            String inicioParam = params.get("inicio");
+            String fimParam = params.get("fim");
+
+            if (inicioParam == null || fimParam == null) {
+                enviarErro(exchange, new IllegalArgumentException(
+                        "Os parâmetros inicio e fim são obrigatórios."
+                ));
+                return;
+            }
+            LocalDate inicio = LocalDate.parse(params.get("inicio"));
+            LocalDate fim = LocalDate.parse(params.get("fim"));
+
+            JsonObject json = new JsonObject();
+            json.addProperty("inicio", inicio.toString());
+            json.addProperty("fim", fim.toString());
+            json.addProperty("totalChamadosConcluidos", JIRA.buscarQuantidadeConcluidos(inicio, fim));
+            json.addProperty("totalChamadosAbertos",JIRA.buscarQuantidadeAbertos(inicio, fim));
+            json.addProperty("totalChamadosEmAndamento", JIRA.buscarQuantidadeEmAndamento(inicio, fim));
+            json.addProperty("totalChamadosPendentes", JIRA.buscarQuantidadePendente(inicio, fim));
+
+            enviarJson(exchange, 200, GSON.toJson(json));
+        } catch (Exception e) {
+            enviarErro(exchange, e);
+        } finally {
+            exchange.close();
+        }
+    }
+
+    /**
+     * GET /api/dashboard/chamados/por-hospital?inicio=YYYY-MM-DD&fim=YYYY-MM-DD
+     * Cruza o aparelho de cada chamado do Jira com a alocação no banco do BioTrace.
+     */
+    private static void chamadosPorHospital(HttpExchange exchange) throws IOException {
+        if (!preparar(exchange)) return;
+
+        try {
+            if (!"GET".equalsIgnoreCase(exchange.getRequestMethod())) {
+                metodoNaoPermitido(exchange);
+                return;
+            }
+
+            Map<String, String> params = queryParams(exchange.getRequestURI().getRawQuery());
+            String inicioParam = params.get("inicio");
+            String fimParam = params.get("fim");
+
+            if (inicioParam == null || fimParam == null) {
+                enviarErro(exchange, new IllegalArgumentException(
+                        "Os parâmetros inicio e fim são obrigatórios."
+                ));
+                return;
+            }
+            LocalDate inicio = LocalDate.parse(inicioParam);
+            LocalDate fim = LocalDate.parse(fimParam);
+
+            enviarJson(exchange, 200, GSON.toJson(
+                    JIRA.distribuirChamadosPorHospital(inicio, fim)));
+        } catch (Exception e) {
+            enviarErro(exchange, e);
+        } finally {
+            exchange.close();
+        }
+    }
+
+    private static void totalAbertosPorPeriodo(HttpExchange exchange) throws IOException {
+        if (!preparar(exchange)) return;
+
+        try {
+            if (!"GET".equalsIgnoreCase(exchange.getRequestMethod())) {
+                metodoNaoPermitido(exchange);
+                return;
+            }
+
+            Map<String, String> params = queryParams(exchange.getRequestURI().getRawQuery());
+            String inicioParam = params.get("inicio");
+            String fimParam = params.get("fim");
+
+            if (inicioParam == null || fimParam == null) {
+                enviarErro(exchange, new IllegalArgumentException(
+                        "Os parâmetros inicio e fim são obrigatórios."
+                ));
+                return;
+            }
+            LocalDate inicio = LocalDate.parse(params.get("inicio"));
+            LocalDate fim = LocalDate.parse(params.get("fim"));
+
+            JsonObject json = new JsonObject();
+            json.addProperty("inicio", inicio.toString());
+            json.addProperty("fim", fim.toString());
+            json.addProperty("totalChamados", JIRA.buscarQuantidadeAbertos(inicio, fim));
+
+            enviarJson(exchange, 200, GSON.toJson(json));
+        } catch (Exception e) {
+            enviarErro(exchange, e);
+        } finally {
+            exchange.close();
+        }
+    }
+
+    /** GET /api/dashboard/chamados/pendentes?inicio=YYYY-MM-DD&fim=YYYY-MM-DD */
+    private static void totalPendentesPorPeriodo(HttpExchange exchange) throws IOException {
+        if (!preparar(exchange)) return;
+
+        try {
+            if (!"GET".equalsIgnoreCase(exchange.getRequestMethod())) {
+                metodoNaoPermitido(exchange);
+                return;
+            }
+
+            Map<String, String> params = queryParams(exchange.getRequestURI().getRawQuery());
+            String inicioParam = params.get("inicio");
+            String fimParam = params.get("fim");
+
+            if (inicioParam == null || fimParam == null) {
+                enviarErro(exchange, new IllegalArgumentException(
+                        "Os parâmetros inicio e fim são obrigatórios."
+                ));
+                return;
+            }
+            LocalDate inicio = LocalDate.parse(inicioParam);
+            LocalDate fim = LocalDate.parse(fimParam);
+
+            JsonObject json = new JsonObject();
+            json.addProperty("inicio", inicio.toString());
+            json.addProperty("fim", fim.toString());
+            json.addProperty("totalChamados", JIRA.buscarQuantidadePendente(inicio, fim));
+
+            enviarJson(exchange, 200, GSON.toJson(json));
+        } catch (Exception e) {
+            enviarErro(exchange, e);
+        } finally {
+            exchange.close();
+        }
+    }
+
+    /** GET /api/dashboard/chamados/em-andamento?inicio=YYYY-MM-DD&fim=YYYY-MM-DD */
+    private static void totalEmAndamentoPorPeriodo(HttpExchange exchange) throws IOException {
+        if (!preparar(exchange)) return;
+
+        try {
+            if (!"GET".equalsIgnoreCase(exchange.getRequestMethod())) {
+                metodoNaoPermitido(exchange);
+                return;
+            }
+
+            Map<String, String> params = queryParams(exchange.getRequestURI().getRawQuery());
+            String inicioParam = params.get("inicio");
+            String fimParam = params.get("fim");
+
+            if (inicioParam == null || fimParam == null) {
+                enviarErro(exchange, new IllegalArgumentException(
+                        "Os parâmetros inicio e fim são obrigatórios."
+                ));
+                return;
+            }
+            LocalDate inicio = LocalDate.parse(inicioParam);
+            LocalDate fim = LocalDate.parse(fimParam);
+
+            JsonObject json = new JsonObject();
+            json.addProperty("inicio", inicio.toString());
+            json.addProperty("fim", fim.toString());
+            json.addProperty("totalChamados", JIRA.buscarQuantidadeEmAndamento(inicio, fim));
+
+            enviarJson(exchange, 200, GSON.toJson(json));
+        } catch (Exception e) {
+            enviarErro(exchange, e);
+        } finally {
+            exchange.close();
+        }
+    }
+
+    private static void slaAderencia(HttpExchange exchange) throws IOException {
+        if (!preparar(exchange)) return;
+
+        try {
+            if (!"GET".equalsIgnoreCase(exchange.getRequestMethod())) {
+                metodoNaoPermitido(exchange);
+                return;
+            }
+
+            Map<String, String> params = queryParams(exchange.getRequestURI().getRawQuery());
+            String inicioParam = params.get("inicio");
+            String fimParam = params.get("fim");
+
+            if (inicioParam == null || fimParam == null) {
+                enviarErro(exchange, new IllegalArgumentException(
+                        "Os parâmetros inicio e fim são obrigatórios."
+                ));
+                return;
+            }
+            LocalDate inicio = LocalDate.parse(params.get("inicio"));
+            LocalDate fim = LocalDate.parse(params.get("fim"));
+
+            JsonObject json = new JsonObject();
+            json.addProperty("inicio", inicio.toString());
+            json.addProperty("fim", fim.toString());
+            json.addProperty("aderenciaSla", JIRA.buscarAderenciaSla(inicio, fim));
+            json.addProperty("qtdAderentes", JIRA.buscarQtdAderenciaSla(inicio, fim));
+            json.addProperty("qtdAtrasos", JIRA.buscarQtdNaoAderenciaSla(inicio, fim));
+
+            enviarJson(exchange, 200, GSON.toJson(json));
+        } catch (Exception e) {
+            enviarErro(exchange, e);
+        } finally {
+            exchange.close();
+        }
+    }
+
     /**
      * GET /api/dashboard?responsavel=Nome&inicio=...&fim=...
      * Devolve os mesmos dados da rota de chamados + o accountId e o total do período.
@@ -221,7 +555,28 @@ public class Main {
     }
 
     /** GET /jira/sla/tempo-medio */
-    private static void tempoMedio(HttpExchange exchange) throws IOException {
+
+//    private static void tempoMedio(HttpExchange exchange) throws IOException {
+//        if (!preparar(exchange)) return;
+//
+//        try {
+//            if (!"GET".equalsIgnoreCase(exchange.getRequestMethod())) {
+//                metodoNaoPermitido(exchange);
+//                return;
+//            }
+//
+//            JsonObject json = new JsonObject();
+//            json.addProperty("tempoMedioMinutos",
+//                    JIRA.calcularTempoMedioAtendimentoTotal());
+//            enviarJson(exchange, 200, GSON.toJson(json));
+//        } catch (Exception e) {
+//            enviarErro(exchange, e);
+//        } finally {
+//            exchange.close();
+//        }
+//    }
+
+    private static void tempoMedioPeriodo(HttpExchange exchange) throws IOException {
         if (!preparar(exchange)) return;
 
         try {
@@ -230,10 +585,64 @@ public class Main {
                 return;
             }
 
+            Map<String, String> params = queryParams(exchange.getRequestURI().getRawQuery());
+            String inicioParam = params.get("inicio");
+            String fimParam = params.get("fim");
+
+            if (inicioParam == null || fimParam == null) {
+                enviarErro(exchange, new IllegalArgumentException(
+                        "Os parâmetros inicio e fim são obrigatórios."
+                ));
+                return;
+            }
+            LocalDate inicio = LocalDate.parse(params.get("inicio"));
+            LocalDate fim = LocalDate.parse(params.get("fim"));
+
             JsonObject json = new JsonObject();
-            json.addProperty("tempoMedioMinutos",
-                    JIRA.calcularTempoMedioAtendimentoTotal());
+            json.addProperty("inicio", inicio.toString());
+            json.addProperty("fim", fim.toString());
+            json.addProperty("tempoMedioPeriodo", JIRA.calcularTempoMedioAtendimentoPeriodo(inicio, fim));
+            json.addProperty("desvioSla", JIRA.calcularDesvioSla(inicio, fim));
+
             enviarJson(exchange, 200, GSON.toJson(json));
+        } catch (Exception e) {
+            enviarErro(exchange, e);
+        } finally {
+            exchange.close();
+        }
+    }
+
+    /**
+     * GET /jira/sla/tempo-medio-por-hospital?inicio=YYYY-MM-DD&fim=YYYY-MM-DD&sla=60
+     * SLA do fabricante default: 60 minutos (valor usado no painel).
+     */
+    private static void tempoMedioPorHospital(HttpExchange exchange) throws IOException {
+        if (!preparar(exchange)) return;
+
+        try {
+            if (!"GET".equalsIgnoreCase(exchange.getRequestMethod())) {
+                metodoNaoPermitido(exchange);
+                return;
+            }
+
+            Map<String, String> params = queryParams(exchange.getRequestURI().getRawQuery());
+            String inicioParam = params.get("inicio");
+            String fimParam = params.get("fim");
+
+            if (inicioParam == null || fimParam == null) {
+                enviarErro(exchange, new IllegalArgumentException(
+                        "Os parâmetros inicio e fim são obrigatórios."
+                ));
+                return;
+            }
+            LocalDate inicio = LocalDate.parse(inicioParam);
+            LocalDate fim = LocalDate.parse(fimParam);
+            int sla = params.containsKey("sla")
+                    ? Integer.parseInt(params.get("sla"))
+                    : 60;
+
+            enviarJson(exchange, 200, GSON.toJson(
+                    JIRA.compararTempoMedioSlaPorHospital(inicio, fim, sla)));
         } catch (Exception e) {
             enviarErro(exchange, e);
         } finally {
@@ -254,6 +663,36 @@ public class Main {
             JsonObject json = new JsonObject();
             json.addProperty("slaMinutos", JIRA.calcularSlaEmpresa());
             enviarJson(exchange, 200, GSON.toJson(json));
+        } catch (Exception e) {
+            enviarErro(exchange, e);
+        } finally {
+            exchange.close();
+        }
+    }
+
+    /**
+     * GET /jira/rechamada?dias=7&minSegundos=60 — mesmo aparelho, mesmo tipo,
+     * criada até 7 dias depois da anterior, desde que distante pelo menos 60 s.
+     */
+    private static void rechamada(HttpExchange exchange) throws IOException {
+        if (!preparar(exchange)) return;
+
+        try {
+            if (!"GET".equalsIgnoreCase(exchange.getRequestMethod())) {
+                metodoNaoPermitido(exchange);
+                return;
+            }
+
+            Map<String, String> params = queryParams(exchange.getRequestURI().getRawQuery());
+            int dias = params.containsKey("dias")
+                    ? Integer.parseInt(params.get("dias"))
+                    : 7;
+            int minSegundos = params.containsKey("minSegundos")
+                    ? Integer.parseInt(params.get("minSegundos"))
+                    : 60;
+
+            enviarJson(exchange, 200,
+                    GSON.toJson(JIRA.calcularTaxaRechamada(dias, minSegundos)));
         } catch (Exception e) {
             enviarErro(exchange, e);
         } finally {
