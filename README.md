@@ -6,6 +6,40 @@ API Java 21 que consulta o Jira para a tela **Eficiência de Chamados** da Web B
 Navegador → Express GET /chamados/<idEmpresa> → Java GET /jira/chamados → Jira Cloud
 ```
 
+## Deploy com Docker na EC2
+
+1. Com o Docker instalado, leve o código para a EC2 e entre na pasta que contém o `Dockerfile`. Não é necessário instalar Java, Maven ou IntelliJ na instância.
+2. Guarde as variáveis fora do repositório. Use `.env.example` como referência e preencha os valores reais diretamente na EC2, uma variável `NOME=valor` por linha:
+
+   ```bash
+   umask 077
+   mkdir -p "$HOME/.config/backend-chamados"
+   nano "$HOME/.config/backend-chamados/.env"
+   chmod 600 "$HOME/.config/backend-chamados/.env"
+   ```
+
+   Mantenha `PORTA=8080` para usar os comandos abaixo. Se o banco for necessário, use em `DB_URL` um endereço do MySQL que seja acessível a partir do contêiner. Dentro dele, `localhost` aponta para o próprio contêiner.
+3. Construa a imagem e suba o serviço. O Docker lê o arquivo por `--env-file` e o Java recebe os valores por `System.getenv()`:
+
+   ```bash
+   docker build -t backend-chamados .
+   docker run -d --name backend-chamados --restart unless-stopped \
+     --env-file "$HOME/.config/backend-chamados/.env" \
+     -p 127.0.0.1:8080:8080 backend-chamados
+   ```
+
+4. Ainda na EC2, confira se a API iniciou:
+
+   ```bash
+   docker ps --filter name=backend-chamados
+   docker logs --tail 50 backend-chamados
+   curl -fsS http://127.0.0.1:8080/
+   ```
+
+   A rota `/` deve responder com `"status":"ok"`. Ela não testa as credenciais nem a conectividade com o Jira ou o MySQL. A porta publicada fica acessível somente pela própria EC2; não abra `8080` no security group para esse teste. A rota `/jira/chamados` limita a origem a loopback por padrão. Em Docker, mesmo acessando pela EC2, o Java pode enxergar o IP do gateway ou do contêiner que fez a chamada. Se o Express receber `403`, configure `CHAMADOS_WEB_IP` para o IP de origem que o Java vê, conforme a rede do deploy.
+
+Ao alterar o `.env`, remova o contêiner existente com `docker rm -f backend-chamados` e execute novamente o `docker run` acima. Reiniciar o mesmo contêiner não recarrega o arquivo.
+
 ## Teste local pela Web BioTrace
 
 1. No IntelliJ, em **Run → Edit Configurations → bio.trace.Main → Environment variables**, configure `JIRA_EMAIL` e `JIRA_API_TOKEN` com o e-mail da conta Atlassian e o token criado nessa mesma conta. Escolha a URL pelo tipo de token:
